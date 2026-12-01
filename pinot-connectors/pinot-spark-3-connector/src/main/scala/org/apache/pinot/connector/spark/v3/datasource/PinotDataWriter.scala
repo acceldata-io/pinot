@@ -164,6 +164,11 @@ class PinotDataWriter[InternalRow](
     // Keep Spark nulls as Pinot nulls instead of the column's default value.
     indexingConfig.setNullHandlingEnabled(true)
     indexingConfig.setInvertedIndexColumns(java.util.Arrays.asList(writeOptions.invertedIndexColumns:_*))
+    // Inverted indexes are skipped during segment build unless this is set. Bloom and range
+    // indexes do not have that extra switch.
+    if (writeOptions.invertedIndexColumns.nonEmpty) {
+      indexingConfig.setCreateInvertedIndexDuringSegmentGeneration(true)
+    }
     indexingConfig.setNoDictionaryColumns(java.util.Arrays.asList(writeOptions.noDictionaryColumns:_*))
     indexingConfig.setBloomFilterColumns(java.util.Arrays.asList(writeOptions.bloomFilterColumns:_*))
     indexingConfig.setRangeIndexColumns(java.util.Arrays.asList(writeOptions.rangeIndexColumns:_*))

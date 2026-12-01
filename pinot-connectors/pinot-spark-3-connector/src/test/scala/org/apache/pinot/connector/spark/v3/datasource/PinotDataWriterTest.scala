@@ -143,6 +143,9 @@ class PinotDataWriterTest extends AnyFunSuite with Matchers with BeforeAndAfter 
     segmentFiles should contain (untarDir + "/metadata.properties")
     segmentFiles should contain (untarDir + "/columns.psf")
 
+    val indexMap = new String(Files.readAllBytes(untarDir.resolve("index_map")), "ISO-8859-1")
+    indexMap should include ("inverted")
+
     // Verify basic metadata content
     val metadataSrc = Source.fromFile(untarDir + "/metadata.properties")
     val metadataContent = metadataSrc.getLines.mkString("\n")
