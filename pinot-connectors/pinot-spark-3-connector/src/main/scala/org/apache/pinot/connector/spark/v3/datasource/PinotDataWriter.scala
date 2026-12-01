@@ -233,33 +233,43 @@ class PinotDataWriter[InternalRow](
           // Pinot has no SHORT type. Store the widened int.
           gr.putValue(field.name, Int.box(record.getShort(idx)))
         case org.apache.spark.sql.types.ArrayType(elementType, _) =>
-          elementType match {
-            case org.apache.spark.sql.types.StringType =>
-              gr.putValue(field.name, record.getArray(idx).array.map(_.asInstanceOf[String]))
-            case org.apache.spark.sql.types.IntegerType =>
-              gr.putValue(field.name, record.getArray(idx).array.map(_.asInstanceOf[Int]))
-            case org.apache.spark.sql.types.LongType =>
-              gr.putValue(field.name, record.getArray(idx).array.map(_.asInstanceOf[Long]))
-            case org.apache.spark.sql.types.FloatType =>
-              gr.putValue(field.name, record.getArray(idx).array.map(_.asInstanceOf[Float]))
-            case org.apache.spark.sql.types.DoubleType =>
-              gr.putValue(field.name, record.getArray(idx).array.map(_.asInstanceOf[Double]))
-            case org.apache.spark.sql.types.BooleanType =>
-              gr.putValue(field.name, record.getArray(idx).array.map(_.asInstanceOf[Boolean]))
-            case org.apache.spark.sql.types.ByteType =>
-              gr.putValue(field.name, record.getArray(idx).array.map(_.asInstanceOf[Byte]))
-            case org.apache.spark.sql.types.BinaryType =>
-              gr.putValue(field.name, record.getArray(idx).array.map(_.asInstanceOf[Array[Byte]]))
-            case org.apache.spark.sql.types.ShortType =>
-              gr.putValue(field.name, record.getArray(idx).array.map(_.asInstanceOf[Short]))
-            case _ =>
-              throw new UnsupportedOperationException(s"Unsupported data type: Array[${elementType}]")
-          }
+          // Spark execution rows hold UnsafeArrayData. Its array() method throws, so read by index.
+          gr.putValue(field.name, readArray(record.getArray(idx), elementType))
         case _ =>
           throw new UnsupportedOperationException("Unsupported data type: " + field.dataType)
       }
     }
     gr
+  }
+
+  private def readArray(array: org.apache.spark.sql.catalyst.util.ArrayData,
+                        elementType: org.apache.spark.sql.types.DataType): Array[AnyRef] = {
+    import org.apache.spark.sql.types._
+    val size = array.numElements()
+    val values = new Array[AnyRef](size)
+    var index = 0
+    while (index < size) {
+      if (!array.isNullAt(index)) {
+        values(index) = elementType match {
+          case StringType => array.getUTF8String(index).toString
+          case IntegerType | DateType => Int.box(array.getInt(index))
+          case ByteType => Int.box(array.getByte(index))
+          case ShortType => Int.box(array.getShort(index))
+          case LongType | TimestampType => Long.box(array.getLong(index))
+          case FloatType => Float.box(array.getFloat(index))
+          case DoubleType => Double.box(array.getDouble(index))
+          case BooleanType => Boolean.box(array.getBoolean(index))
+          case BinaryType => array.getBinary(index)
+          case _: DecimalType =>
+            val decimal = array.getDecimal(index, 38, 18)
+            if (decimal == null) null else decimal.toJavaBigDecimal
+          case other =>
+            throw new UnsupportedOperationException(s"Unsupported data type: Array[$other]")
+        }
+      }
+      index += 1
+    }
+    values
   }
 
   /** Placeholder stored beside the null flag. Pinot reads the null flag when null handling is on. */
