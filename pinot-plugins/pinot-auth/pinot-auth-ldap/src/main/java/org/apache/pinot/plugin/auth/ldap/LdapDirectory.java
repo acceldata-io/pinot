@@ -519,11 +519,51 @@ final class LdapDirectory {
   }
 
   private static DirectoryUnavailableException unavailable(String what, NamingException e) {
-    String reason = e instanceof CommunicationException || e instanceof ServiceUnavailableException
+    return new DirectoryUnavailableException("LDAP directory unavailable (" + what + ": " + reason(e) + ")", e);
+  }
+
+  /// Why a connection or a lookup failed, for the log: a TLS failure (untrusted certificate, host name mismatch, empty
+  /// trust store) is reported as such, not as an unreachable server, so the trust store can be checked first.
+  static String reason(NamingException e) {
+    Throwable tls = tlsCause(e);
+    if (tls != null) {
+      return "TLS handshake failed: " + rootMessage(tls) + "; check the server certificate and its host name against "
+          + "truststore.path (and the trust store's password)";
+    }
+    return e instanceof CommunicationException || e instanceof ServiceUnavailableException
         ? "server unreachable"
         : e instanceof NameNotFoundException ? "the base DN does not exist or this connection may not read it"
             : e.getClass().getSimpleName();
-    return new DirectoryUnavailableException("LDAP directory unavailable (" + what + ": " + reason + ")", e);
+  }
+
+  @Nullable
+  private static Throwable tlsCause(Throwable e) {
+    Set<Throwable> seen = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    for (Throwable t = e; t != null && seen.add(t); t = next(t)) {
+      if (t instanceof javax.net.ssl.SSLException || t instanceof java.security.cert.CertificateException) {
+        return t;
+      }
+    }
+    return null;
+  }
+
+  @Nullable
+  private static Throwable next(Throwable t) {
+    // JNDI keeps the underlying exception as the root cause, not always as the cause
+    if (t instanceof NamingException && ((NamingException) t).getRootCause() != null) {
+      return ((NamingException) t).getRootCause();
+    }
+    return t.getCause();
+  }
+
+  private static String rootMessage(Throwable t) {
+    Throwable root = t;
+    Set<Throwable> seen = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    while (next(root) != null && seen.add(root)) {
+      root = next(root);
+    }
+    String message = root.getMessage() != null ? root.getMessage() : root.getClass().getSimpleName();
+    return message.length() > 200 ? message.substring(0, 200) + "..." : message;
   }
 
   static void close(@Nullable LdapContext context) {
@@ -547,6 +587,17 @@ final class LdapDirectory {
     try (InputStream in = Files.newInputStream(Paths.get(path))) {
       KeyStore store = KeyStore.getInstance(type);
       store.load(in, alias != null ? secrets.resolve(alias) : null);
+      // A PKCS12 trust store read without its password loads without error but without its (encrypted) certificates:
+      // every LDAPS handshake would then fail. Refuse to start instead, naming the likely cause.
+      boolean trusted = false;
+      for (java.util.Enumeration<String> aliases = store.aliases(); aliases.hasMoreElements() && !trusted; ) {
+        trusted = store.isCertificateEntry(aliases.nextElement());
+      }
+      if (!trusted) {
+        throw new IllegalArgumentException("LDAP: truststore.path '" + path + "' holds no trusted certificate"
+            + (alias == null ? " as read without a password: set truststore.password.alias (its password)"
+            : ": check that it holds the directory's CA certificate"));
+      }
       TrustManagerFactory trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
       trust.init(store);
       SSLContext context = SSLContext.getInstance("TLS");
