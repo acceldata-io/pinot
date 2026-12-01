@@ -43,6 +43,46 @@
       <groupId>org.apache.pinot</groupId>
       <artifactId>pinot-jdbc-client</artifactId>
     </dependency>
+    <!--
+      Reactor edges for the Spark shaded JARs copied by pinot-assembly.xml.
+      Maven -T will not package pinot-distribution until these modules finish.
+      A dependency on the pinot-connectors aggregator POM does not order its
+      children. provided keeps the connectors out of pinot-all, and the
+      exclusions keep Spark's transitive stack out of this dependency tree.
+    -->
+    <dependency>
+      <groupId>org.apache.pinot</groupId>
+      <artifactId>pinot-spark-2-connector</artifactId>
+      <scope>provided</scope>
+      <exclusions>
+        <exclusion>
+          <groupId>*</groupId>
+          <artifactId>*</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.pinot</groupId>
+      <artifactId>pinot-spark-3-connector</artifactId>
+      <scope>provided</scope>
+      <exclusions>
+        <exclusion>
+          <groupId>*</groupId>
+          <artifactId>*</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.pinot</groupId>
+      <artifactId>pinot-spark-4-connector</artifactId>
+      <scope>provided</scope>
+      <exclusions>
+        <exclusion>
+          <groupId>*</groupId>
+          <artifactId>*</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
   </dependencies>
   <build>
     <plugins>
