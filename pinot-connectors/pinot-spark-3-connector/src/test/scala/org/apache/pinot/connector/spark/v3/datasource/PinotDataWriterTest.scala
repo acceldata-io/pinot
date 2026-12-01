@@ -20,7 +20,7 @@ package org.apache.pinot.connector.spark.v3.datasource
 
 import org.apache.pinot.connector.spark.common.PinotDataSourceWriteOptions
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.types.{IntegerType, LongType, StringType, StructField, StructType, BinaryType}
+import org.apache.spark.sql.types.{BinaryType, ByteType, IntegerType, LongType, ShortType, StringType, StructField, StructType}
 import org.apache.spark.sql.connector.write.WriterCommitMessage
 import org.scalatest.matchers.should.Matchers
 import org.apache.hadoop.fs.{FileSystem, Path}
@@ -191,6 +191,34 @@ class PinotDataWriterTest extends AnyFunSuite with Matchers with BeforeAndAfter 
 
       segmentName shouldBe expected
     }
+  }
+
+  test("Byte and Short columns are stored as Pinot INT") {
+    val writeOptions = PinotDataSourceWriteOptions(
+      tableName = "testTable",
+      savePath = "/tmp/pinot",
+      timeColumnName = null,
+      timeFormat = null,
+      timeGranularity = null,
+      segmentNameFormat = "{table}_{partitionId:03}",
+      invertedIndexColumns = Array.empty,
+      noDictionaryColumns = Array.empty,
+      bloomFilterColumns = Array.empty,
+      rangeIndexColumns = Array.empty
+    )
+    val writeSchema = StructType(Seq(
+      StructField("b", ByteType),
+      StructField("s", ShortType)
+    ))
+    val pinotSchema = SparkToPinotTypeTranslator.translate(
+      writeSchema, writeOptions.tableName, null, null, null)
+    val writer = new PinotDataWriter[InternalRow](0, 0, writeOptions, writeSchema, pinotSchema)
+    writer.write(new GenericInternalRow(Array[Any](127.toByte, 32000.toShort)))
+    writer.bufferedRecordReader.rewind()
+    val row = writer.bufferedRecordReader.next()
+    row.getValue("b") shouldEqual 127
+    row.getValue("s") shouldEqual 32000
+    writer.close()
   }
 }
 

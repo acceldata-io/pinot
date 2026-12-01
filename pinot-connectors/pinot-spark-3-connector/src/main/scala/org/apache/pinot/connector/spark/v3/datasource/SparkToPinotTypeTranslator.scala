@@ -54,7 +54,7 @@ object SparkToPinotTypeTranslator {
 
   private def translateType(sparkType: DataType): FieldSpec.DataType = sparkType match {
     case _: StringType => FieldSpec.DataType.STRING
-    case _: IntegerType => FieldSpec.DataType.INT
+    case _: IntegerType | _: ByteType | _: ShortType => FieldSpec.DataType.INT
     case _: LongType => FieldSpec.DataType.LONG
     case _: FloatType => FieldSpec.DataType.FLOAT
     case _: DoubleType => FieldSpec.DataType.DOUBLE
