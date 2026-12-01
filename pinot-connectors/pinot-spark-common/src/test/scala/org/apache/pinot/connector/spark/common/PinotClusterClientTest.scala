@@ -19,6 +19,9 @@
 package org.apache.pinot.connector.spark.common
 
 import com.sun.net.httpserver.{HttpExchange, HttpHandler, HttpServer}
+import org.apache.pinot.connector.spark.common.query.ScanQuery
+import org.apache.pinot.spi.config.table.TableType
+
 import java.io.OutputStream
 import java.net.InetSocketAddress
 
@@ -114,6 +117,33 @@ class PinotClusterClientTest extends BaseTest {
     val routingSql = PinotClusterClient.queryForRouting(sql)
     routingSql should startWith("SELECT 1 FROM spc_wide_OFFLINE")
     routingSql.contains("xxxxx") shouldBe false
+  }
+
+  test("getRoutingTable should return no splits when the table has no segments") {
+    val testServer = HttpServer.create(new InetSocketAddress(0), 0)
+    val serverPort = testServer.getAddress.getPort
+    testServer.createContext("/debug/routingTable/sql", new HttpHandler {
+      override def handle(exchange: HttpExchange): Unit = {
+        val response = "{}".getBytes("UTF-8")
+        exchange.sendResponseHeaders(200, response.length)
+        val os: OutputStream = exchange.getResponseBody
+        os.write(response)
+        os.close()
+      }
+    })
+    testServer.start()
+
+    try {
+      val query = ScanQuery(
+        "spc_empty",
+        Some(TableType.OFFLINE),
+        "SELECT * FROM spc_empty_OFFLINE LIMIT 10",
+        "SELECT * FROM spc_empty_REALTIME LIMIT 10")
+      val routing = PinotClusterClient.getRoutingTable(s"localhost:$serverPort", query)
+      routing(TableType.OFFLINE) shouldBe empty
+    } finally {
+      testServer.stop(0)
+    }
   }
 
   test("queryForRouting should keep a short query unchanged") {

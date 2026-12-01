@@ -192,8 +192,9 @@ private[pinot] object PinotClusterClient extends Logging {
         )
       }
 
+    // A table with no segments has an empty routing table. That is an empty read, not an error.
     if (routingTables.values.forall(_.isEmpty)) {
-      throw PinotException(s"Received routing tables are empty")
+      logInfo(s"Routing table is empty for '${scanQuery.rawTableName}'; reading zero rows")
     }
 
     routingTables
@@ -276,11 +277,8 @@ private[pinot] object PinotClusterClient extends Logging {
             }
             val fallbackUri = new URI(String.format(ROUTING_TABLE_SIMPLE_TEMPLATE, scheme, targetUrl, tableFromSql))
             val fallbackResponse = HttpUtils.sendGetRequest(fallbackUri, authHeader, authToken)
-            val decoded = decodeTo(fallbackResponse, classOf[Map[String, List[String]]])
-            if (decoded.isEmpty) {
-              throw PinotException(s"Received empty routing table for '$tableFromSql'")
-            }
-            decoded
+            // An empty map means the table has no segments. The caller reads zero rows.
+            decodeTo(fallbackResponse, classOf[Map[String, List[String]]])
           case _ =>
             throw PinotException(
               s"An error occurred while getting routing table for query, '$sql'",
