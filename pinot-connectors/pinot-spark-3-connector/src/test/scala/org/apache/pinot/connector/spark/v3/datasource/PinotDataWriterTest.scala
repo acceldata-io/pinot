@@ -20,6 +20,7 @@ package org.apache.pinot.connector.spark.v3.datasource
 
 import org.apache.pinot.connector.spark.common.PinotDataSourceWriteOptions
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.sql.catalyst.expressions.UnsafeArrayData
 import org.apache.spark.sql.types.{BinaryType, ByteType, IntegerType, LongType, ShortType, StringType, StructField, StructType}
 import org.apache.spark.sql.connector.write.WriterCommitMessage
@@ -254,7 +255,7 @@ class PinotDataWriterTest extends AnyFunSuite with Matchers with BeforeAndAfter 
       writeSchema, writeOptions.tableName, null, null, null)
     val writer = new PinotDataWriter[InternalRow](0, 0, writeOptions, writeSchema, pinotSchema)
     writer.write(new GenericInternalRow(Array[Any](null, null)))
-    writer.write(new GenericInternalRow(Array[Any](5, "a")))
+    writer.write(new GenericInternalRow(Array[Any](5, UTF8String.fromString("a"))))
     writer.bufferedRecordReader.rewind()
     val nullRow = writer.bufferedRecordReader.next()
     nullRow.isNullValue("id") shouldBe true
