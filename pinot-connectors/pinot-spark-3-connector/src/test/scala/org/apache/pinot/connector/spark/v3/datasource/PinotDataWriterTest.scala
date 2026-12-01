@@ -38,6 +38,12 @@ import scala.io.Source
 
 class PinotDataWriterTest extends AnyFunSuite with Matchers with BeforeAndAfter {
 
+  private def countWriterTempDirs: Int = {
+    val tmp = new File(System.getProperty("java.io.tmpdir"))
+    val prefix = "org.apache.pinot.connector.spark.v3.datasource.PinotDataWriter"
+    tmp.listFiles().count(file => file.getName.startsWith(prefix))
+  }
+
   var tmpDir: File = _
 
   before {
@@ -122,8 +128,10 @@ class PinotDataWriterTest extends AnyFunSuite with Matchers with BeforeAndAfter 
     val record2 = new TestInternalRow(Array[Any]("Bob", 25, 1234567891L, "Bob".getBytes))
     writer.write(record2)
 
+    val tempDirsBeforeCommit = countWriterTempDirs
     val commitMessage: WriterCommitMessage = writer.commit()
     commitMessage shouldBe a[SuccessWriterCommitMessage]
+    countWriterTempDirs shouldEqual tempDirsBeforeCommit
 
     // Verify that the segment is created and stored in the target location
     val fs = FileSystem.get(new URI(writeOptions.savePath), new org.apache.hadoop.conf.Configuration())

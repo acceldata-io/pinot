@@ -75,6 +75,7 @@ class PinotDataWriter[InternalRow](
   }
   private var startTime = Long.MaxValue
   private var endTime = 0L
+  private var segmentTempDir: File = _
 
   override def write(record: catalyst.InternalRow): Unit = {
     bufferedRecordReader.write(internalRowToGenericRow(record))
@@ -88,11 +89,15 @@ class PinotDataWriter[InternalRow](
   }
 
   override def commit(): WriterCommitMessage = {
-    val segmentName = getSegmentName
-    val segmentDir = generateSegment(segmentName)
-    val segmentTarFile = tarSegmentDir(segmentName, segmentDir)
-    pushSegmentTarFile(segmentTarFile)
-    new SuccessWriterCommitMessage(segmentName)
+    try {
+      val segmentName = getSegmentName
+      val segmentDir = generateSegment(segmentName)
+      val segmentTarFile = tarSegmentDir(segmentName, segmentDir)
+      pushSegmentTarFile(segmentTarFile)
+      new SuccessWriterCommitMessage(segmentName)
+    } finally {
+      deleteSegmentTempDir()
+    }
   }
 
   /** This method is used to generate the segment name based on the format
@@ -146,6 +151,7 @@ class PinotDataWriter[InternalRow](
 
   private[pinot] def generateSegment(segmentName: String): File = {
     val outputDir = Files.createTempDirectory(classOf[PinotDataWriter[InternalRow]].getName).toFile
+    segmentTempDir = outputDir
     val indexingConfig = getIndexConfig
     val segmentGeneratorConfig = getSegmentGenerationConfig(segmentName, indexingConfig, outputDir)
 
@@ -319,11 +325,21 @@ class PinotDataWriter[InternalRow](
   override def abort(): Unit = {
     logger.info("Aborting writer")
     bufferedRecordReader.close()
+    deleteSegmentTempDir()
   }
 
   override def close(): Unit = {
     logger.info("Closing writer")
     bufferedRecordReader.close()
+    deleteSegmentTempDir()
+  }
+
+  private def deleteSegmentTempDir(): Unit = {
+    val dir = segmentTempDir
+    segmentTempDir = null
+    if (dir != null && dir.exists()) {
+      FileUtils.deleteDirectory(dir)
+    }
   }
 }
 
