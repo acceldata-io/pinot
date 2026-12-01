@@ -219,6 +219,58 @@ public class LdapAuthenticatorTest {
   }
 
   @Test
+  public void testTlsFailuresAreNotReportedAsUnreachable()
+      throws Exception {
+    String bindDn = "cn=pinot-bind,ou=services," + BASE;
+    char[] bindPassword = EmbeddedLdap.BIND_PASSWORD.toCharArray();
+    // Untrusted server certificate (JVM default trust store): a TLS failure, not an unreachable server
+    Map<String, Object> untrusted = ldaps();
+    untrusted.remove("truststore.path");
+    untrusted.remove("truststore.password.alias");
+    LdapDirectory.DirectoryUnavailableException e = expectThrows(LdapDirectory.DirectoryUnavailableException.class,
+        () -> directory(untrusted).open(bindDn, bindPassword, false));
+    assertTrue(e.getMessage().contains("TLS handshake failed"), e.getMessage());
+    assertFalse(e.getMessage().contains("server unreachable"), e.getMessage());
+    // Trusted certificate for another host name: also a TLS failure
+    Map<String, Object> otherHost = ldaps();
+    otherHost.put("urls", "ldaps://localhost:" + _otherHostPort);
+    e = expectThrows(LdapDirectory.DirectoryUnavailableException.class,
+        () -> directory(otherHost).open(bindDn, bindPassword, false));
+    assertTrue(e.getMessage().contains("TLS handshake failed"), e.getMessage());
+    // Nothing listening: still an unreachable server
+    int closed;
+    try (ServerSocket socket = new ServerSocket(0)) {
+      closed = socket.getLocalPort();
+    }
+    Map<String, Object> down = ldaps();
+    down.put("connect.timeout.ms", "1000");
+    down.put("urls", "ldaps://localhost:" + closed);
+    e = expectThrows(LdapDirectory.DirectoryUnavailableException.class,
+        () -> directory(down).open(bindDn, bindPassword, false));
+    assertTrue(e.getMessage().contains("server unreachable"), e.getMessage());
+  }
+
+  private static LdapDirectory directory(Map<String, Object> config) {
+    return new LdapDirectory(new PinotConfiguration(config), EmbeddedLdap.SECRETS);
+  }
+
+  @Test
+  public void testTrustStoreReadWithoutItsPasswordFailsTheStart() {
+    // A PKCS12 trust store read without its password shows no certificates: refuse to start, naming the setting
+    Map<String, Object> noPassword = ldaps();
+    noPassword.remove("truststore.password.alias");
+    IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> authenticator(noPassword));
+    assertTrue(e.getMessage().contains("holds no trusted certificate"), e.getMessage());
+    assertTrue(e.getMessage().contains("truststore.password.alias"), e.getMessage());
+    // A wrong password is a load error that names the trust store
+    SecretResolver wrong = alias -> alias.equals("ldap.truststore.password") ? "wrong".toCharArray()
+        : EmbeddedLdap.SECRETS.resolve(alias);
+    LdapAuthenticator authenticator = new LdapAuthenticator();
+    e = expectThrows(IllegalArgumentException.class, () -> authenticator.init(new PinotConfiguration(ldaps()), wrong));
+    assertTrue(e.getMessage().contains("cannot load truststore.path"), e.getMessage());
+  }
+
+  @Test
   public void testFailoverAndOutage()
       throws Exception {
     int closed;
