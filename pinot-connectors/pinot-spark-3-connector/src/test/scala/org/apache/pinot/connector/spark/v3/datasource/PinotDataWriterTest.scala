@@ -20,6 +20,7 @@ package org.apache.pinot.connector.spark.v3.datasource
 
 import org.apache.pinot.connector.spark.common.PinotDataSourceWriteOptions
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.UnsafeArrayData
 import org.apache.spark.sql.types.{BinaryType, ByteType, IntegerType, LongType, ShortType, StringType, StructField, StructType}
 import org.apache.spark.sql.connector.write.WriterCommitMessage
 import org.scalatest.matchers.should.Matchers
@@ -250,6 +251,34 @@ class PinotDataWriterTest extends AnyFunSuite with Matchers with BeforeAndAfter 
     val valueRow = writer.bufferedRecordReader.next()
     valueRow.isNullValue("id") shouldBe false
     valueRow.getValue("c") shouldEqual "a"
+    writer.close()
+  }
+
+  test("Array columns are read from UnsafeArrayData by index") {
+    val writeOptions = PinotDataSourceWriteOptions(
+      tableName = "testTable",
+      savePath = "/tmp/pinot",
+      timeColumnName = null,
+      timeFormat = null,
+      timeGranularity = null,
+      segmentNameFormat = "{table}_{partitionId:03}",
+      invertedIndexColumns = Array.empty,
+      noDictionaryColumns = Array.empty,
+      bloomFilterColumns = Array.empty,
+      rangeIndexColumns = Array.empty
+    )
+    val writeSchema = StructType(Seq(
+      StructField("id", IntegerType),
+      StructField("mv", org.apache.spark.sql.types.ArrayType(IntegerType))
+    ))
+    val pinotSchema = SparkToPinotTypeTranslator.translate(
+      writeSchema, writeOptions.tableName, null, null, null)
+    val writer = new PinotDataWriter[InternalRow](0, 0, writeOptions, writeSchema, pinotSchema)
+    val values = UnsafeArrayData.fromPrimitiveArray(Array(1, 2, 2))
+    writer.write(new GenericInternalRow(Array[Any](1, values)))
+    writer.bufferedRecordReader.rewind()
+    val row = writer.bufferedRecordReader.next()
+    row.getValue("mv").asInstanceOf[Array[AnyRef]].toSeq shouldEqual Seq(Int.box(1), Int.box(2), Int.box(2))
     writer.close()
   }
 }
