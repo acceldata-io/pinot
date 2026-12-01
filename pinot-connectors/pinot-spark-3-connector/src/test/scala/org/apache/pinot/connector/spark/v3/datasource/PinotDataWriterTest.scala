@@ -124,9 +124,10 @@ class PinotDataWriterTest extends AnyFunSuite with Matchers with BeforeAndAfter 
       writeSchema, writeOptions.tableName, writeOptions.timeColumnName,
       writeOptions.timeFormat, writeOptions.timeGranularity)
     val writer = new PinotDataWriter[InternalRow](0, 0, writeOptions, writeSchema, pinotSchema)
-    val record1 = new TestInternalRow(Array[Any]("Alice", 30, 1234567890L, "Alice".getBytes))
+    // Names are out of order so Pinot cannot use the sorted forward index as the inverted index.
+    val record1 = new TestInternalRow(Array[Any]("Bob", 30, 1234567890L, "Bob".getBytes))
     writer.write(record1)
-    val record2 = new TestInternalRow(Array[Any]("Bob", 25, 1234567891L, "Bob".getBytes))
+    val record2 = new TestInternalRow(Array[Any]("Alice", 25, 1234567891L, "Alice".getBytes))
     writer.write(record2)
 
     val tempDirsBeforeCommit = countWriterTempDirs
