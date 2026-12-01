@@ -200,7 +200,10 @@ class PinotDataWriter[InternalRow](
       null, null, null, null, false, null, null,
       null, null)
 
-    val segmentGeneratorConfig = new SegmentGeneratorConfig(tableConfig, pinotSchema)
+    // The two-arg constructor drops inverted indexes unless a table flag is set. Pass true when
+    // the write options name inverted columns so those indexes are built into the segment.
+    val segmentGeneratorConfig = new SegmentGeneratorConfig(
+      tableConfig, pinotSchema, writeOptions.invertedIndexColumns.nonEmpty)
     segmentGeneratorConfig.setTableName(tableName)
     segmentGeneratorConfig.setSegmentName(segmentName)
     segmentGeneratorConfig.setOutDir(outputDir.getAbsolutePath)
