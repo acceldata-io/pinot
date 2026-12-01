@@ -76,6 +76,36 @@ class PinotClusterClientTest extends BaseTest {
     }
   }
 
+  test("getBrokerInstances should accept brokers keyed by the typed table name") {
+    val testServer = HttpServer.create(new InetSocketAddress(0), 0)
+    val serverPort = testServer.getAddress.getPort
+    val tableName = "spc_types"
+    val mockResponse =
+      s"""{
+        "${tableName}_OFFLINE": [
+          {"host": "broker-1", "port": 8099, "instanceName": "Broker_offline"}
+        ]
+      }"""
+
+    testServer.createContext("/tables/livebrokers", new HttpHandler {
+      override def handle(exchange: HttpExchange): Unit = {
+        val response = mockResponse.getBytes("UTF-8")
+        exchange.sendResponseHeaders(200, response.length)
+        val os: OutputStream = exchange.getResponseBody
+        os.write(response)
+        os.close()
+      }
+    })
+    testServer.start()
+
+    try {
+      val brokerUrls = PinotClusterClient.getBrokerInstances(s"localhost:$serverPort", tableName)
+      brokerUrls should contain("broker-1:8099")
+    } finally {
+      testServer.stop(0)
+    }
+  }
+
   test("getBrokerInstances should throw PinotException on HttpUtils failure") {
     // Test that getBrokerInstances handles failures by using an unreachable endpoint
     val tableName = "testTable"

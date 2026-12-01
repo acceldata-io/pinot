@@ -72,17 +72,26 @@ private[pinot] object PinotClusterClient extends Logging {
       val uri = new URI(String.format(TABLE_BROKER_INSTANCES_TEMPLATE, scheme, targetUrl, tableName))
       val response = HttpUtils.sendGetRequest(uri, authHeader, authToken)
 
-      // Decode the JSON response into a map of table name to list of LiveBrokerInfo objects
+      // Decode the JSON response into a map of table name to list of LiveBrokerInfo objects.
+      // Pinot keys this map by the typed name (table_OFFLINE / table_REALTIME) even when the
+      // request used the raw table name.
       val typeRef = new TypeReference[Map[String, List[BrokerInstanceInfo]]] {}
       val tableToInstancesMap = decodeTo(response, typeRef)
 
-      // Extract the LiveBrokerInfo list for the requested table
-      val brokerInfos = tableToInstancesMap.getOrElse(tableName, List.empty[BrokerInstanceInfo])
+      val rawTableName = TableNameBuilder.extractRawTableName(tableName)
+      val candidateNames = List(
+        tableName,
+        TableNameBuilder.OFFLINE.tableNameWithType(rawTableName),
+        TableNameBuilder.REALTIME.tableNameWithType(rawTableName)
+      ).distinct
+      val brokerInfos = candidateNames.flatMap { name =>
+        tableToInstancesMap.getOrElse(name, List.empty[BrokerInstanceInfo])
+      }
 
       // Map the broker info objects to "host:port" strings
       val brokerUrls = brokerInfos.map { brokerInfo =>
         s"${brokerInfo.host}:${brokerInfo.port}"
-      }
+      }.distinct
 
       if (brokerUrls.isEmpty) {
         throw new IllegalStateException(s"Not found broker instance for table '$tableName'")
