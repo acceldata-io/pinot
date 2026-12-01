@@ -26,7 +26,7 @@ import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationD
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig
 import org.apache.pinot.spi.config.table.{IndexingConfig, SegmentsValidationAndRetentionConfig, TableConfig, TableCustomConfig, TenantConfig}
 import org.apache.pinot.spi.data.readers.GenericRow
-import org.apache.pinot.spi.data.Schema
+import org.apache.pinot.spi.data.{FieldSpec, Schema}
 import org.apache.pinot.spi.ingestion.batch.spec.Constants
 import org.apache.pinot.spi.utils.DataSizeUtils
 import org.apache.spark.sql.catalyst
@@ -161,6 +161,8 @@ class PinotDataWriter[InternalRow](
 
   private def getIndexConfig: IndexingConfig = {
     val indexingConfig = new IndexingConfig
+    // Keep Spark nulls as Pinot nulls instead of the column's default value.
+    indexingConfig.setNullHandlingEnabled(true)
     indexingConfig.setInvertedIndexColumns(java.util.Arrays.asList(writeOptions.invertedIndexColumns:_*))
     indexingConfig.setNoDictionaryColumns(java.util.Arrays.asList(writeOptions.noDictionaryColumns:_*))
     indexingConfig.setBloomFilterColumns(java.util.Arrays.asList(writeOptions.bloomFilterColumns:_*))
@@ -207,7 +209,9 @@ class PinotDataWriter[InternalRow](
     val gr = new GenericRow()
 
     writeSchema.fields.zipWithIndex foreach { case(field, idx) =>
-      field.dataType match {
+      if (record.isNullAt(idx)) {
+        gr.putDefaultNullValue(field.name, defaultNullValue(field.dataType))
+      } else field.dataType match {
         case org.apache.spark.sql.types.StringType =>
           gr.putValue(field.name, record.getString(idx))
         case org.apache.spark.sql.types.IntegerType =>
@@ -256,6 +260,29 @@ class PinotDataWriter[InternalRow](
       }
     }
     gr
+  }
+
+  /** Placeholder stored beside the null flag. Pinot reads the null flag when null handling is on. */
+  private def defaultNullValue(dataType: org.apache.spark.sql.types.DataType): Object = {
+    import org.apache.spark.sql.types._
+    dataType match {
+      case ArrayType(elementType, _) =>
+        defaultNullValue(elementType)
+      case _ =>
+        val pinotType = dataType match {
+          case StringType => FieldSpec.DataType.STRING
+          case IntegerType | ByteType | ShortType | DateType => FieldSpec.DataType.INT
+          case LongType | TimestampType => FieldSpec.DataType.LONG
+          case FloatType => FieldSpec.DataType.FLOAT
+          case DoubleType => FieldSpec.DataType.DOUBLE
+          case BooleanType => FieldSpec.DataType.BOOLEAN
+          case BinaryType => FieldSpec.DataType.BYTES
+          case _: DecimalType => FieldSpec.DataType.BIG_DECIMAL
+          case other =>
+            throw new UnsupportedOperationException("Unsupported data type: " + other)
+        }
+        FieldSpec.getDefaultNullValue(FieldSpec.FieldType.DIMENSION, pinotType, null)
+    }
   }
 
   private def tarSegmentDir(segmentName: String, segmentDir: File): File = {

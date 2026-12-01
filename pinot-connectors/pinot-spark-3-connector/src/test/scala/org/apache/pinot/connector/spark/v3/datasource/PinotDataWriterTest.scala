@@ -220,6 +220,38 @@ class PinotDataWriterTest extends AnyFunSuite with Matchers with BeforeAndAfter 
     row.getValue("s") shouldEqual 32000
     writer.close()
   }
+
+  test("NULL string and int values are stored as Pinot nulls") {
+    val writeOptions = PinotDataSourceWriteOptions(
+      tableName = "testTable",
+      savePath = "/tmp/pinot",
+      timeColumnName = null,
+      timeFormat = null,
+      timeGranularity = null,
+      segmentNameFormat = "{table}_{partitionId:03}",
+      invertedIndexColumns = Array.empty,
+      noDictionaryColumns = Array.empty,
+      bloomFilterColumns = Array.empty,
+      rangeIndexColumns = Array.empty
+    )
+    val writeSchema = StructType(Seq(
+      StructField("id", IntegerType, nullable = true),
+      StructField("c", StringType, nullable = true)
+    ))
+    val pinotSchema = SparkToPinotTypeTranslator.translate(
+      writeSchema, writeOptions.tableName, null, null, null)
+    val writer = new PinotDataWriter[InternalRow](0, 0, writeOptions, writeSchema, pinotSchema)
+    writer.write(new GenericInternalRow(Array[Any](null, null)))
+    writer.write(new GenericInternalRow(Array[Any](5, "a")))
+    writer.bufferedRecordReader.rewind()
+    val nullRow = writer.bufferedRecordReader.next()
+    nullRow.isNullValue("id") shouldBe true
+    nullRow.isNullValue("c") shouldBe true
+    val valueRow = writer.bufferedRecordReader.next()
+    valueRow.isNullValue("id") shouldBe false
+    valueRow.getValue("c") shouldEqual "a"
+    writer.close()
+  }
 }
 
 private class TestInternalRow(values: Array[Any]) extends GenericInternalRow(values) {
