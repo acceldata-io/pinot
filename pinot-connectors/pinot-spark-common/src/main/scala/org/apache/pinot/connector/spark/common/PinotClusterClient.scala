@@ -38,6 +38,8 @@ private[pinot] object PinotClusterClient extends Logging {
   private val TIME_BOUNDARY_TEMPLATE = "%s://%s/debug/timeBoundary/%s"
   private val ROUTING_TABLE_TEMPLATE = "%s://%s/debug/routingTable/sql?query=%s"
   private val ROUTING_TABLE_SIMPLE_TEMPLATE = "%s://%s/debug/routingTable/%s"
+  // Stay under the broker's request-line limit after the URL path and encoding overhead.
+  private val MAX_ROUTING_QUERY_LENGTH = 4000
   private val INSTANCES_API_TEMPLATE = "%s://%s/instances/%s"
 
   def getTableSchema(controllerUrl: String, tableName: String, useHttps: Boolean = false, authHeader: Option[String] = None, authToken: Option[String] = None, proxyEnabled: Boolean = false): Schema = {
@@ -226,9 +228,30 @@ private[pinot] object PinotClusterClient extends Logging {
     }
   }
 
+  /**
+   * Routing is a GET query parameter. A wide column list makes that URL longer than the broker
+   * accepts (~8KB) and the broker returns HTTP 400. Column projection does not change which
+   * servers own the segments, so a long SELECT list is replaced with a constant.
+   */
+  private[pinot] def queryForRouting(sql: String): String = {
+    val encodedLength = URLEncoder.encode(sql, "UTF-8").length
+    if (encodedLength <= MAX_ROUTING_QUERY_LENGTH) {
+      sql
+    } else {
+      val shortened = sql.replaceFirst("(?is)SELECT\\s+.+?\\s+FROM\\s+", "SELECT 1 FROM ")
+      if (shortened == sql) {
+        throw PinotException(
+          s"Routing query is $encodedLength encoded bytes and its SELECT list could not be shortened")
+      }
+      logInfo(s"Shortened routing query from $encodedLength encoded bytes so the broker URL stays under the limit")
+      shortened
+    }
+  }
+
   private def getRoutingTableForQuery(brokerUrl: String, sql: String, useHttps: Boolean = false, authHeader: Option[String] = None, authToken: Option[String] = None, proxyEnabled: Boolean = false): Map[String, List[String]] = {
     Try {
-      val encodedSqlQueryParam = URLEncoder.encode(sql, "UTF-8")
+      val routingSql = queryForRouting(sql)
+      val encodedSqlQueryParam = URLEncoder.encode(routingSql, "UTF-8")
       val scheme = if (useHttps) "https" else "http"
       val targetUrl = brokerUrl
       val uri = new URI(String.format(ROUTING_TABLE_TEMPLATE, scheme, targetUrl, encodedSqlQueryParam))
