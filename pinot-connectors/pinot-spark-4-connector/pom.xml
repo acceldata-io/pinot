@@ -133,9 +133,14 @@
                       <substitution expression="$$internal"/>
                       <fileset dir="${project.build.directory}/shaded-service-fix" includes="META-INF/services/**"/>
                     </replaceregexp>
-                    <jar destfile="${project.build.directory}/${project.build.finalName}-shaded.jar" update="true">
-                      <fileset dir="${project.build.directory}/shaded-service-fix"/>
-                    </jar>
+                    <!-- Ant's jar task cannot update a Zip64 archive. The JDK jar tool can. -->
+                    <exec executable="${java.home}/bin/jar" failonerror="true">
+                      <arg value="uf"/>
+                      <arg value="${project.build.directory}/${project.build.finalName}-shaded.jar"/>
+                      <arg value="-C"/>
+                      <arg value="${project.build.directory}/shaded-service-fix"/>
+                      <arg value="META-INF"/>
+                    </exec>
                     <delete dir="${project.build.directory}/shaded-service-fix"/>
                   </target>
                 </configuration>
