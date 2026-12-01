@@ -106,6 +106,21 @@ class PinotClusterClientTest extends BaseTest {
     }
   }
 
+  test("queryForRouting should drop a select list that would make the broker URL too long") {
+    val wideColumns = (0 until 40).map { i =>
+      "\"" + s"c$i" + ("x" * 200) + "\""
+    }.mkString(",")
+    val sql = s"SELECT $wideColumns FROM spc_wide_OFFLINE LIMIT 10"
+    val routingSql = PinotClusterClient.queryForRouting(sql)
+    routingSql should startWith("SELECT 1 FROM spc_wide_OFFLINE")
+    routingSql.contains("xxxxx") shouldBe false
+  }
+
+  test("queryForRouting should keep a short query unchanged") {
+    val sql = """SELECT "id" FROM spc_types_OFFLINE LIMIT 10"""
+    PinotClusterClient.queryForRouting(sql) shouldEqual sql
+  }
+
   test("getBrokerInstances should throw PinotException on HttpUtils failure") {
     // Test that getBrokerInstances handles failures by using an unreachable endpoint
     val tableName = "testTable"
