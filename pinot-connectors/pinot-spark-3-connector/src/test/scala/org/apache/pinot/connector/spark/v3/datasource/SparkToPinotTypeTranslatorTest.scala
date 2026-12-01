@@ -29,6 +29,8 @@ class SparkToPinotTypeTranslatorTest extends AnyFunSuite {
     val typeMappings = List(
       (StringType, FieldSpec.DataType.STRING),
       (IntegerType, FieldSpec.DataType.INT),
+      (ByteType, FieldSpec.DataType.INT),
+      (ShortType, FieldSpec.DataType.INT),
       (LongType, FieldSpec.DataType.LONG),
       (FloatType, FieldSpec.DataType.FLOAT),
       (DoubleType, FieldSpec.DataType.DOUBLE),
@@ -65,6 +67,8 @@ class SparkToPinotTypeTranslatorTest extends AnyFunSuite {
     val arrayTypeMappings = List(
       (ArrayType(StringType), FieldSpec.DataType.STRING),
       (ArrayType(IntegerType), FieldSpec.DataType.INT),
+      (ArrayType(ByteType), FieldSpec.DataType.INT),
+      (ArrayType(ShortType), FieldSpec.DataType.INT),
       (ArrayType(LongType), FieldSpec.DataType.LONG),
       (ArrayType(FloatType), FieldSpec.DataType.FLOAT),
       (ArrayType(DoubleType), FieldSpec.DataType.DOUBLE),

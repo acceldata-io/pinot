@@ -221,11 +221,13 @@ class PinotDataWriter[InternalRow](
         case org.apache.spark.sql.types.BooleanType =>
           gr.putValue(field.name, record.getBoolean(idx))
         case org.apache.spark.sql.types.ByteType =>
-          gr.putValue(field.name, record.getByte(idx))
+          // Pinot has no BYTE type. Store the widened int.
+          gr.putValue(field.name, Int.box(record.getByte(idx)))
         case org.apache.spark.sql.types.BinaryType =>
           gr.putValue(field.name, record.getBinary(idx))
         case org.apache.spark.sql.types.ShortType =>
-          gr.putValue(field.name, record.getShort(idx))
+          // Pinot has no SHORT type. Store the widened int.
+          gr.putValue(field.name, Int.box(record.getShort(idx)))
         case org.apache.spark.sql.types.ArrayType(elementType, _) =>
           elementType match {
             case org.apache.spark.sql.types.StringType =>
