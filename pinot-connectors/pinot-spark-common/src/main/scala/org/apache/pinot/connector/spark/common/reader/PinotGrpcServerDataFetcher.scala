@@ -109,7 +109,10 @@ private[reader] class PinotGrpcServerDataFetcher(pinotSplit: PinotSplit, readOpt
         if serverResponse.getMetadataMap.get("responseType") == "data"
       } yield DataTableFactory.getDataTable(serverResponse.getPayload.toByteArray)
 
-      dataTables.filter(_.getNumberOfRows > 0)
+      dataTables.map { dataTable =>
+        PinotServerDataFetcher.failOnPinotError(dataTable)
+        dataTable
+      }.filter(_.getNumberOfRows > 0)
 
     } catch {
       case e: io.grpc.StatusRuntimeException =>

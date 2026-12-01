@@ -142,6 +142,8 @@ private[reader] class PinotServerDataFetcher(
       .map(_.getDataTable)
       .filter(_ != null)
 
+    dataTables.foreach(PinotServerDataFetcher.failOnPinotError)
+
     if (dataTables.isEmpty) {
       throw PinotException(s"${pinotSplit.serverAndSegments.toString} could not respond the query")
     }
@@ -207,6 +209,13 @@ private[reader] class PinotServerDataFetcher(
 }
 
 object PinotServerDataFetcher {
+
+  private[reader] def failOnPinotError(dataTable: DataTable): Unit = {
+    val exceptions = dataTable.getExceptions
+    if (exceptions != null && !exceptions.isEmpty) {
+      throw PinotException(s"Pinot server returned an error: $exceptions")
+    }
+  }
 
   def apply(
       partitionId: Int,

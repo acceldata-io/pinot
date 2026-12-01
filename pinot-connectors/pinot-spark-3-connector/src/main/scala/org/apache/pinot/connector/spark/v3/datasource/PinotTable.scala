@@ -18,7 +18,7 @@
  */
 package org.apache.pinot.connector.spark.v3.datasource
 
-import org.apache.pinot.connector.spark.common.PinotDataSourceReadOptions
+import org.apache.pinot.connector.spark.common.{PinotClusterClient, PinotDataSourceReadOptions}
 import org.apache.spark.sql.connector.catalog.{SupportsRead, SupportsWrite, Table, TableCapability}
 import org.apache.spark.sql.connector.read.ScanBuilder
 import org.apache.spark.sql.connector.write.{LogicalWriteInfo, WriteBuilder}
@@ -26,6 +26,8 @@ import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 import java.util
+
+import scala.collection.JavaConverters._
 
 /**
  * PinotTable implements Spark's Table interface to expose a logical representation of a
@@ -46,7 +48,29 @@ class PinotTable(name: String, schema: StructType) extends Table with SupportsRe
 
   override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
     val readParameters = PinotDataSourceReadOptions.from(options)
+    rejectUnknownColumns(readParameters)
     new PinotScanBuilder(readParameters)
+  }
+
+  /**
+   * A user-supplied schema is not checked by Spark against Pinot. A missing column makes
+   * count() succeed (it does not project that column) and collect() return zero rows.
+   */
+  private def rejectUnknownColumns(readParameters: PinotDataSourceReadOptions): Unit = {
+    val pinotSchema = PinotClusterClient.getTableSchema(
+      readParameters.controller,
+      readParameters.tableName,
+      readParameters.useHttps,
+      readParameters.authHeader,
+      readParameters.authToken,
+      readParameters.proxyEnabled)
+    val knownColumns = pinotSchema.getColumnNames.asScala.map(_.toLowerCase).toSet
+    val missing = schema.fieldNames.filterNot(name => knownColumns.contains(name.toLowerCase))
+    if (missing.nonEmpty) {
+      throw new IllegalArgumentException(
+        "Column '" + missing.mkString("', '") +
+          "' in the supplied schema does not exist in Pinot table '" + readParameters.tableName + "'")
+    }
   }
 
   override def newWriteBuilder(info: LogicalWriteInfo): WriteBuilder = {
