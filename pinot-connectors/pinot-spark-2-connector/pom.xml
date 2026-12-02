@@ -80,48 +80,6 @@
               </execution>
             </executions>
           </plugin>
-          <!--
-            Shade relocates classes with replaceFirst, which treats \$ as $.
-            Service files are rewritten by string concatenation, so they keep the
-            backslash. Strip that backslash from the service lists after the shaded jar is built.
-          -->
-          <plugin>
-            <groupId>org.apache.maven.plugins</groupId>
-            <artifactId>maven-antrun-plugin</artifactId>
-            <executions>
-              <execution>
-                <id>fix-shaded-service-dollar</id>
-                <phase>package</phase>
-                <goals>
-                  <goal>run</goal>
-                </goals>
-                <configuration>
-                  <target>
-                    <unzip src="${project.build.directory}/${project.build.finalName}-shaded.jar"
-                           dest="${project.build.directory}/shaded-service-fix">
-                      <patternset>
-                        <include name="META-INF/services/**"/>
-                      </patternset>
-                    </unzip>
-                    <replaceregexp flags="g" byline="true" encoding="UTF-8">
-                      <regexp pattern="\\\$internal"/>
-                      <substitution expression="$$internal"/>
-                      <fileset dir="${project.build.directory}/shaded-service-fix" includes="META-INF/services/**"/>
-                    </replaceregexp>
-                    <!-- Ant's jar task cannot update a Zip64 archive. The JDK jar tool can. -->
-                    <exec executable="${java.home}/bin/jar" failonerror="true">
-                      <arg value="uf"/>
-                      <arg value="${project.build.directory}/${project.build.finalName}-shaded.jar"/>
-                      <arg value="-C"/>
-                      <arg value="${project.build.directory}/shaded-service-fix"/>
-                      <arg value="META-INF"/>
-                    </exec>
-                    <delete dir="${project.build.directory}/shaded-service-fix"/>
-                  </target>
-                </configuration>
-              </execution>
-            </executions>
-          </plugin>
         </plugins>
       </build>
     </profile>
