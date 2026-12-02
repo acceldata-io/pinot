@@ -148,24 +148,32 @@ object PinotDataSourceReadOptions {
       HttpUtils.configureHttpsClient(keystorePath, keystorePassword, truststorePath, truststorePassword)
     }
 
-    val broker = options.get(PinotDataSourceReadOptions.CONFIG_BROKER) match {
-      case s if s == null || s.isEmpty =>
-        val brokerInstances = PinotClusterClient.getBrokerInstances(controller, tableName, useHttps, authHeader, authToken, proxyEnabled)
-        Random.shuffle(brokerInstances).head
-      case s => s
-    }
-    // connector related options
     val usePushDownFilters =
       options.getBoolean(CONFIG_USE_PUSH_DOWN_FILTERS, DEFAULT_USE_PUSH_DOWN_FILTERS)
     val segmentsPerSplit = options.getInt(CONFIG_SEGMENTS_PER_SPLIT, DEFAULT_SEGMENTS_PER_SPLIT)
+    if (segmentsPerSplit <= 0) {
+      throw new IllegalArgumentException(
+        s"$CONFIG_SEGMENTS_PER_SPLIT must be a positive integer, got '${options.get(CONFIG_SEGMENTS_PER_SPLIT)}'")
+    }
     val pinotServerTimeoutMs =
       options.getLong(CONFIG_PINOT_SERVER_TIMEOUT_MS, DEFAULT_PINOT_SERVER_TIMEOUT_MS)
+    if (pinotServerTimeoutMs <= 0) {
+      throw new IllegalArgumentException(
+        s"$CONFIG_PINOT_SERVER_TIMEOUT_MS must be a positive integer, got " +
+          s"'${options.get(CONFIG_PINOT_SERVER_TIMEOUT_MS)}'")
+    }
     val useGrpcServer = options.getBoolean(CONFIG_USE_GRPC_SERVER, DEFAULT_USE_GRPC_SERVER)
     val queryOptions = options.getOrDefault(CONFIG_QUERY_OPTIONS, "")
       .split(QUERY_OPTIONS_DELIMITER).filter(_.nonEmpty).toSet
     val failOnInvalidSegments = options.getBoolean(CONFIG_FAIL_ON_INVALID_SEGMENTS,
       DEFAULT_FAIL_ON_INVALID_SEGMENTS)
 
+    val broker = options.get(PinotDataSourceReadOptions.CONFIG_BROKER) match {
+      case s if s == null || s.isEmpty =>
+        val brokerInstances = PinotClusterClient.getBrokerInstances(controller, tableName, useHttps, authHeader, authToken, proxyEnabled)
+        Random.shuffle(brokerInstances).head
+      case s => s
+    }
     PinotDataSourceReadOptions(
       tableName,
       tableType,
