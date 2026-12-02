@@ -144,7 +144,7 @@ public class CaseInsensitiveStringMap implements Map<String, String> {
     } else if (value.equalsIgnoreCase("false")) {
       return false;
     } else {
-      throw new IllegalArgumentException(value + " is not a boolean string.");
+      throw new IllegalArgumentException(key + " must be true or false, got '" + value + "'");
     }
   }
 
@@ -154,7 +154,14 @@ public class CaseInsensitiveStringMap implements Map<String, String> {
    */
   public int getInt(String key, int defaultValue) {
     String value = get(key);
-    return value == null ? defaultValue : Integer.parseInt(value);
+    if (value == null) {
+      return defaultValue;
+    }
+    try {
+      return Integer.parseInt(value);
+    } catch (NumberFormatException e) {
+      throw new IllegalArgumentException(key + " must be an integer, got '" + value + "'", e);
+    }
   }
 
   /**
@@ -163,7 +170,14 @@ public class CaseInsensitiveStringMap implements Map<String, String> {
    */
   public long getLong(String key, long defaultValue) {
     String value = get(key);
-    return value == null ? defaultValue : Long.parseLong(value);
+    if (value == null) {
+      return defaultValue;
+    }
+    try {
+      return Long.parseLong(value);
+    } catch (NumberFormatException e) {
+      throw new IllegalArgumentException(key + " must be an integer, got '" + value + "'", e);
+    }
   }
 
   /**
