@@ -19,15 +19,21 @@
 package org.apache.pinot.connector.spark.v3.datasource
 
 import org.apache.pinot.connector.spark.common.PinotDataSourceWriteOptions
+import org.apache.pinot.segment.local.recordtransformer.NullValueTransformer
+import org.apache.pinot.spi.config.table.TableType
+import org.apache.pinot.spi.data.Schema
+import org.apache.pinot.spi.data.readers.GenericRow
+import org.apache.pinot.spi.utils.builder.TableConfigBuilder
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{CreateArray, Literal, UnsafeProjection}
+import org.apache.spark.sql.types.Decimal
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.sql.catalyst.expressions.UnsafeArrayData
-import org.apache.spark.sql.types.{BinaryType, ByteType, IntegerType, LongType, ShortType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, ByteType, DecimalType, IntegerType, LongType, ShortType, StringType, StructField, StructType}
 import org.apache.spark.sql.connector.write.WriterCommitMessage
 import org.scalatest.matchers.should.Matchers
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.pinot.common.utils.TarCompressionUtils
-import org.apache.pinot.spi.data.readers.GenericRow
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow
 import org.scalatest.BeforeAndAfter
 import org.scalatest.funsuite.AnyFunSuite
@@ -259,6 +265,10 @@ class PinotDataWriterTest extends AnyFunSuite with Matchers with BeforeAndAfter 
     writer.write(new GenericInternalRow(Array[Any](5, UTF8String.fromString("a"))))
     writer.bufferedRecordReader.rewind()
     val nullRow = writer.bufferedRecordReader.next()
+    // The buffer keeps the null. The null flag is set when segment generation transforms the row.
+    nullRow.getValue("id") shouldBe null
+    nullRow.getValue("c") shouldBe null
+    applyNullTransformer(nullRow, pinotSchema, null)
     nullRow.isNullValue("id") shouldBe true
     nullRow.isNullValue("c") shouldBe true
     val valueRow = writer.bufferedRecordReader.next()
@@ -293,6 +303,81 @@ class PinotDataWriterTest extends AnyFunSuite with Matchers with BeforeAndAfter 
     val row = writer.bufferedRecordReader.next()
     row.getValue("mv").asInstanceOf[Array[AnyRef]].toSeq shouldEqual Seq(Int.box(1), Int.box(2), Int.box(2))
     writer.close()
+  }
+
+  test("NULL array and time cells keep a null for the segment null transformer") {
+    val writeOptions = PinotDataSourceWriteOptions(
+      tableName = "testTable",
+      savePath = "/tmp/pinot",
+      timeColumnName = "ts",
+      timeFormat = "1:SECONDS:EPOCH",
+      timeGranularity = "1:SECONDS",
+      segmentNameFormat = "{table}_{startTime}_{endTime}",
+      invertedIndexColumns = Array.empty,
+      noDictionaryColumns = Array.empty,
+      bloomFilterColumns = Array.empty,
+      rangeIndexColumns = Array.empty
+    )
+    val writeSchema = StructType(Seq(
+      StructField("tags", ArrayType(StringType), nullable = true),
+      StructField("ts", LongType, nullable = true)
+    ))
+    val pinotSchema = SparkToPinotTypeTranslator.translate(
+      writeSchema, writeOptions.tableName, writeOptions.timeColumnName,
+      writeOptions.timeFormat, writeOptions.timeGranularity)
+    val writer = new PinotDataWriter[InternalRow](0, 0, writeOptions, writeSchema, pinotSchema)
+    writer.write(new GenericInternalRow(Array[Any](null, null)))
+    writer.write(new GenericInternalRow(Array[Any](null, 50L)))
+    writer.getSegmentName shouldEqual "testTable_50_50"
+    writer.bufferedRecordReader.rewind()
+    val nullRow = writer.bufferedRecordReader.next()
+    nullRow.getValue("tags") shouldBe null
+    nullRow.getValue("ts") shouldBe null
+    applyNullTransformer(nullRow, pinotSchema, "ts")
+    nullRow.isNullValue("tags") shouldBe true
+    nullRow.isNullValue("ts") shouldBe true
+    nullRow.getValue("tags").getClass.isArray shouldBe true
+    nullRow.getValue("ts") should not equal Long.box(Long.MinValue)
+    writer.close()
+  }
+
+  test("Decimal array elements keep their precision and scale") {
+    val writeOptions = PinotDataSourceWriteOptions(
+      tableName = "testTable",
+      savePath = "/tmp/pinot",
+      timeColumnName = null,
+      timeFormat = null,
+      timeGranularity = null,
+      segmentNameFormat = "{table}_{partitionId:03}",
+      invertedIndexColumns = Array.empty,
+      noDictionaryColumns = Array.empty,
+      bloomFilterColumns = Array.empty,
+      rangeIndexColumns = Array.empty
+    )
+    val elementType = DecimalType(10, 2)
+    val writeSchema = StructType(Seq(
+      StructField("amounts", ArrayType(elementType), nullable = false)
+    ))
+    val pinotSchema = SparkToPinotTypeTranslator.translate(
+      writeSchema, writeOptions.tableName, null, null, null)
+    val writer = new PinotDataWriter[InternalRow](0, 0, writeOptions, writeSchema, pinotSchema)
+    val decimal = Decimal(new java.math.BigDecimal("12.34"), 10, 2)
+    val projection = UnsafeProjection.create(Seq(CreateArray(Seq(Literal(decimal, elementType)))))
+    val unsafeRow = projection.apply(new GenericInternalRow(Array.empty[Any]))
+    writer.write(new GenericInternalRow(Array[Any](unsafeRow.getArray(0))))
+    writer.bufferedRecordReader.rewind()
+    val row = writer.bufferedRecordReader.next()
+    val values = row.getValue("amounts").asInstanceOf[Array[AnyRef]]
+    values.toSeq shouldEqual Seq(new java.math.BigDecimal("12.34"))
+    writer.close()
+  }
+
+  private def applyNullTransformer(row: GenericRow, schema: Schema, timeColumn: String): Unit = {
+    val builder = new TableConfigBuilder(TableType.OFFLINE).setTableName(schema.getSchemaName)
+    if (timeColumn != null) {
+      builder.setTimeColumnName(timeColumn)
+    }
+    new NullValueTransformer(builder.build(), schema).transform(row)
   }
 }
 
