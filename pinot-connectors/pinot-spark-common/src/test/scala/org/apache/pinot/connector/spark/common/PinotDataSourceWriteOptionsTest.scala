@@ -34,6 +34,7 @@ class PinotDataSourceWriteOptionsTest extends BaseTest {
       PinotDataSourceWriteOptions.CONFIG_TIME_COLUMN_NAME -> "timeCol",
       PinotDataSourceWriteOptions.CONFIG_TIME_FORMAT -> "EPOCH|SECONDS",
       PinotDataSourceWriteOptions.CONFIG_TIME_GRANULARITY -> "1:SECONDS",
+      PinotDataSourceWriteOptions.CONFIG_CONTROLLER -> "localhost:9000"
     )
 
     val pinotDataSourceWriteOptions = PinotDataSourceWriteOptions.from(options.asJava)
@@ -60,7 +61,7 @@ class PinotDataSourceWriteOptionsTest extends BaseTest {
     pinotDataSourceWriteOptions.noDictionaryColumns.toSeq shouldEqual expected.noDictionaryColumns.toSeq
     pinotDataSourceWriteOptions.bloomFilterColumns.toSeq shouldEqual expected.bloomFilterColumns.toSeq
     pinotDataSourceWriteOptions.rangeIndexColumns.toSeq shouldEqual expected.rangeIndexColumns.toSeq
-
+    pinotDataSourceWriteOptions.controller shouldEqual "localhost:9000"
   }
 
   test("Should throw exception if `table` option is missing") {
