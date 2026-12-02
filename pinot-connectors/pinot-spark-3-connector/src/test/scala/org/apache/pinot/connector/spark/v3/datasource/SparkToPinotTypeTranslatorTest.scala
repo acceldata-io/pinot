@@ -20,6 +20,7 @@ package org.apache.pinot.connector.spark.v3.datasource
 
 import org.apache.pinot.spi.data.FieldSpec
 import org.apache.pinot.spi.data.FieldSpec.FieldType
+import org.apache.pinot.spi.data.Schema
 import org.apache.spark.sql.types._
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -87,5 +88,25 @@ class SparkToPinotTypeTranslatorTest extends AnyFunSuite {
       assert(pinotSchema.getFieldSpecFor(fieldName).getDataType == expectedPinotType)
       assert(!pinotSchema.getFieldSpecFor(fieldName).isSingleValueField)
     }
+  }
+
+  test("Reject a DataFrame column whose type does not match the Pinot table") {
+    val sparkSchema = StructType(Array(StructField("v", StringType)))
+    val tableSchema = new Schema.SchemaBuilder().setSchemaName("spc_manual_w73")
+      .addSingleValueDimension("v", FieldSpec.DataType.INT).build()
+    val problems = SparkToPinotTypeTranslator.findIncompatibleColumns(
+      sparkSchema, tableSchema, "spc_manual_w73", null, null, null)
+    assert(problems.size == 1)
+    assert(problems.head.contains("Column 'v' is single-value INT in Pinot table 'spc_manual_w73'"))
+    assert(problems.head.contains("writes single-value STRING"))
+  }
+
+  test("Accept a DataFrame column whose type matches the Pinot table") {
+    val sparkSchema = StructType(Array(StructField("v", IntegerType)))
+    val tableSchema = new Schema.SchemaBuilder().setSchemaName("spc_manual_w73")
+      .addSingleValueDimension("v", FieldSpec.DataType.INT).build()
+    val problems = SparkToPinotTypeTranslator.findIncompatibleColumns(
+      sparkSchema, tableSchema, "spc_manual_w73", null, null, null)
+    assert(problems.isEmpty)
   }
 }

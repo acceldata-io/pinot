@@ -22,6 +22,8 @@ import org.apache.pinot.spi.data.{FieldSpec, Schema}
 import org.apache.pinot.spi.data.Schema.SchemaBuilder
 import org.apache.spark.sql.types._
 
+import scala.collection.JavaConverters._
+
 
 object SparkToPinotTypeTranslator {
   def translate(sparkSchema: StructType,
@@ -50,6 +52,40 @@ object SparkToPinotTypeTranslator {
     }
 
     schemaBuilder.build
+  }
+
+  /**
+   * Columns that already exist in the Pinot table and cannot store this DataFrame.
+   * A missing table column is left alone so a new table can be created from the DataFrame.
+   */
+  def findIncompatibleColumns(sparkSchema: StructType,
+                              tableSchema: Schema,
+                              tableName: String,
+                              timeColumn: String,
+                              timeFormat: String,
+                              timeGranularity: String): Seq[String] = {
+    val generated = translate(sparkSchema, tableName, timeColumn, timeFormat, timeGranularity)
+    generated.getColumnNames.asScala.flatMap { name =>
+      val existing = tableSchema.getFieldSpecFor(name)
+      if (existing == null) {
+        None
+      } else {
+        val written = generated.getFieldSpecFor(name)
+        val typeMismatch = existing.getDataType != written.getDataType
+        val cardinalityMismatch = existing.isSingleValueField != written.isSingleValueField
+        if (typeMismatch || cardinalityMismatch) {
+          Some("Column '" + name + "' is " + describe(existing) + " in Pinot table '" + tableName +
+            "' but the DataFrame writes " + describe(written))
+        } else {
+          None
+        }
+      }
+    }.toSeq
+  }
+
+  private def describe(fieldSpec: FieldSpec): String = {
+    val cardinality = if (fieldSpec.isSingleValueField) "single-value" else "multi-value"
+    cardinality + " " + fieldSpec.getDataType
   }
 
   private def translateType(sparkType: DataType): FieldSpec.DataType = sparkType match {
