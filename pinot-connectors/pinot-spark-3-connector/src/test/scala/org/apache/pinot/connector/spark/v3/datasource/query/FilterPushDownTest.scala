@@ -52,10 +52,11 @@ class FilterPushDownTest extends BaseTest {
   )
 
   test("Unsupported filters should be filtered") {
+    val arrayEquals = EqualTo("attr21", Seq(1, 2))
     val (accepted, postScan) = FilterPushDown.acceptFilters(filters)
 
-    accepted should contain theSameElementsAs filters
-    postScan should contain theSameElementsAs Seq.empty
+    accepted should contain theSameElementsAs filters.filterNot(_ == arrayEquals)
+    postScan should contain theSameElementsAs Seq(arrayEquals)
   }
 
   test("SQL query should be created from spark filters") {
@@ -66,7 +67,7 @@ class FilterPushDownTest extends BaseTest {
         s"""(("attr10" = 'hello') OR ("attr11" >= 13)) AND ("attr12" LIKE '%pinot%' ESCAPE '\\') AND ("attr13" IN (10, 20)) AND """ +
         s"""(NOT ("attr20" != '123' OR "attr20" IS NULL OR '123' IS NULL) OR ("attr20" IS NULL AND '123' IS NULL)) AND """ +
         s"""("attr14" IS NULL) AND ("attr15" IS NOT NULL) AND ("attr16" LIKE 'pinot1%' ESCAPE '\\') AND ("attr17" LIKE '%pinot2' ESCAPE '\\') AND """ +
-        s"""("attr18" = '2020-01-01 00:00:15.0') AND ("attr19" < '2020-01-01') AND ("attr21" = List(1, 2)) AND """ +
+        s"""("attr18" = '2020-01-01 00:00:15.0') AND ("attr19" < '2020-01-01') AND """ +
         s"""("attr22" = 10.5)"""
 
     whereClause.get shouldEqual expectedOutput
@@ -90,5 +91,11 @@ class FilterPushDownTest extends BaseTest {
     whereClause.get shouldEqual
       """("s" LIKE 'a\%%' ESCAPE '\') AND ("s" LIKE '%'') OR (''a''=''a' ESCAPE '\') AND """ +
         """("s" LIKE '%O''Brien%' ESCAPE '\') AND ("s" LIKE '%a\_b%' ESCAPE '\')"""
+  }
+
+  test("Array equality is not pushed into Pinot SQL") {
+    FilterPushDown.compileFiltersToSqlWhereClause(Array(EqualTo("mvi", Seq(809, -905)))) shouldBe None
+    FilterPushDown.compileFiltersToSqlWhereClause(Array(EqualTo("mvs", Array("a'b")))) shouldBe None
+    FilterPushDown.compileFiltersToSqlWhereClause(Array(EqualNullSafe("mvi", Seq(1, 2)))) shouldBe None
   }
 }

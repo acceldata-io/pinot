@@ -53,6 +53,8 @@ private[pinot] object FilterPushDown {
   }
 
   private def isFilterSupported(filter: Filter): Boolean = filter match {
+    case EqualTo(_, value) if isCollection(value) => false
+    case EqualNullSafe(_, value) if isCollection(value) => false
     case _: EqualTo => true
     case _: EqualNullSafe => true
     case _: In => true
@@ -73,6 +75,15 @@ private[pinot] object FilterPushDown {
 
   private def escapeSql(value: String): String =
     if (value == null) null else value.replace("'", "''")
+
+  /** A whole array compared with '=' is not valid Pinot SQL. Spark applies that filter locally. */
+  private def isCollection(value: Any): Boolean = value match {
+    case _: String => false
+    case _: Array[_] => true
+    case _: Seq[_] => true
+    case _: java.util.Collection[_] => true
+    case _ => false
+  }
 
   /**
    * LIKE treats % and _ as wildcards and a quote ends the literal. Escape both, and escape
@@ -108,7 +119,9 @@ private[pinot] object FilterPushDown {
 
   private def compileFilter(filter: Filter): Option[String] = {
     val whereCondition = filter match {
+      case EqualTo(_, value) if isCollection(value) => null
       case EqualTo(attr, value) => s"${escapeAttr(attr)} = ${compileValue(value)}"
+      case EqualNullSafe(_, value) if isCollection(value) => null
       case EqualNullSafe(attr, value) =>
         s"NOT (${escapeAttr(attr)} != ${compileValue(value)} OR ${escapeAttr(attr)} IS NULL OR " +
           s"${compileValue(value)} IS NULL) OR " +
