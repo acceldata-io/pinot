@@ -26,7 +26,7 @@ import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationD
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig
 import org.apache.pinot.spi.config.table.{IndexingConfig, SegmentsValidationAndRetentionConfig, TableConfig, TableCustomConfig, TenantConfig}
 import org.apache.pinot.spi.data.readers.GenericRow
-import org.apache.pinot.spi.data.{FieldSpec, Schema}
+import org.apache.pinot.spi.data.Schema
 import org.apache.pinot.spi.ingestion.batch.spec.Constants
 import org.apache.pinot.spi.utils.DataSizeUtils
 import org.apache.spark.sql.catalyst
@@ -80,8 +80,9 @@ class PinotDataWriter[InternalRow](
   override def write(record: catalyst.InternalRow): Unit = {
     bufferedRecordReader.write(internalRowToGenericRow(record))
 
-    // Tracking startTime and endTime for segment name generation purposes
-    if (timeColumnIndex > -1 && isTimeColumnNumeric) {
+    // Tracking startTime and endTime for segment name generation purposes.
+    // A null time cell is not a timestamp of 0.
+    if (timeColumnIndex > -1 && isTimeColumnNumeric && !record.isNullAt(timeColumnIndex)) {
       val time = record.getLong(timeColumnIndex)
       startTime = Math.min(startTime, time)
       endTime = Math.max(endTime, time)
@@ -223,8 +224,11 @@ class PinotDataWriter[InternalRow](
     val gr = new GenericRow()
 
     writeSchema.fields.zipWithIndex foreach { case(field, idx) =>
+      // Leave the cell null. Segment generation's NullValueTransformer fills the right default
+      // (an Object[] for a multi-value column, a valid time for the time column) and sets the
+      // null flag. A pre-filled scalar default skips that step.
       if (record.isNullAt(idx)) {
-        gr.putDefaultNullValue(field.name, defaultNullValue(field.dataType))
+        gr.putValue(field.name, null)
       } else field.dataType match {
         case org.apache.spark.sql.types.StringType =>
           gr.putValue(field.name, record.getString(idx))
@@ -274,8 +278,8 @@ class PinotDataWriter[InternalRow](
           case DoubleType => Double.box(array.getDouble(index))
           case BooleanType => Boolean.box(array.getBoolean(index))
           case BinaryType => array.getBinary(index)
-          case _: DecimalType =>
-            val decimal = array.getDecimal(index, 38, 18)
+          case decimalType: DecimalType =>
+            val decimal = array.getDecimal(index, decimalType.precision, decimalType.scale)
             if (decimal == null) null else decimal.toJavaBigDecimal
           case other =>
             throw new UnsupportedOperationException(s"Unsupported data type: Array[$other]")
@@ -284,29 +288,6 @@ class PinotDataWriter[InternalRow](
       index += 1
     }
     values
-  }
-
-  /** Placeholder stored beside the null flag. Pinot reads the null flag when null handling is on. */
-  private def defaultNullValue(dataType: org.apache.spark.sql.types.DataType): Object = {
-    import org.apache.spark.sql.types._
-    dataType match {
-      case ArrayType(elementType, _) =>
-        defaultNullValue(elementType)
-      case _ =>
-        val pinotType = dataType match {
-          case StringType => FieldSpec.DataType.STRING
-          case IntegerType | ByteType | ShortType | DateType => FieldSpec.DataType.INT
-          case LongType | TimestampType => FieldSpec.DataType.LONG
-          case FloatType => FieldSpec.DataType.FLOAT
-          case DoubleType => FieldSpec.DataType.DOUBLE
-          case BooleanType => FieldSpec.DataType.BOOLEAN
-          case BinaryType => FieldSpec.DataType.BYTES
-          case _: DecimalType => FieldSpec.DataType.BIG_DECIMAL
-          case other =>
-            throw new UnsupportedOperationException("Unsupported data type: " + other)
-        }
-        FieldSpec.getDefaultNullValue(FieldSpec.FieldType.DIMENSION, pinotType, null)
-    }
   }
 
   private def tarSegmentDir(segmentName: String, segmentDir: File): File = {
@@ -341,7 +322,13 @@ class PinotDataWriter[InternalRow](
     val dir = segmentTempDir
     segmentTempDir = null
     if (dir != null && dir.exists()) {
-      FileUtils.deleteDirectory(dir)
+      try {
+        FileUtils.deleteDirectory(dir)
+      } catch {
+        case e: Exception =>
+          // commit() calls this from finally. A delete failure must not hide the original error.
+          logger.warn("Failed to delete temporary segment directory " + dir.getAbsolutePath, e)
+      }
     }
   }
 }
