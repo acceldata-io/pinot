@@ -34,10 +34,11 @@ private[pinot] object FilterPushDown {
    * @return where clause, or None if filters does not exists
    */
   def compileFiltersToSqlWhereClause(filters: Array[Filter]): Option[String] = {
-    if (filters.isEmpty) {
+    val clauses = filters.flatMap(compileFilter)
+    if (clauses.isEmpty) {
       None
     } else {
-      Option(filters.flatMap(compileFilter).map(filter => s"($filter)").mkString(" AND "))
+      Option(clauses.map(filter => s"($filter)").mkString(" AND "))
     }
   }
 
@@ -73,6 +74,26 @@ private[pinot] object FilterPushDown {
   private def escapeSql(value: String): String =
     if (value == null) null else value.replace("'", "''")
 
+  /**
+   * LIKE treats % and _ as wildcards and a quote ends the literal. Escape both, and escape
+   * backslash first so the ESCAPE character itself is not consumed.
+   */
+  private def escapeLikeValue(value: String): String = {
+    value.replace("\\", "\\\\").replace("'", "''").replace("%", "\\%").replace("_", "\\_")
+  }
+
+  private def likePredicate(attr: String, prefixWildcard: Boolean, value: String, suffixWildcard: Boolean): String = {
+    val pattern = new StringBuilder
+    if (prefixWildcard) {
+      pattern.append('%')
+    }
+    pattern.append(escapeLikeValue(value))
+    if (suffixWildcard) {
+      pattern.append('%')
+    }
+    s"${escapeAttr(attr)} LIKE '${pattern.toString}' ESCAPE '\\'"
+  }
+
   private def compileValue(value: Any): Any = value match {
     case stringValue: String => s"'${escapeSql(stringValue)}'"
     case timestampValue: Timestamp => "'" + timestampValue + "'"
@@ -98,9 +119,9 @@ private[pinot] object FilterPushDown {
       case GreaterThanOrEqual(attr, value) => s"${escapeAttr(attr)} >= ${compileValue(value)}"
       case IsNull(attr) => s"${escapeAttr(attr)} IS NULL"
       case IsNotNull(attr) => s"${escapeAttr(attr)} IS NOT NULL"
-      case StringStartsWith(attr, value) => s"${escapeAttr(attr)} LIKE '$value%'"
-      case StringEndsWith(attr, value) => s"${escapeAttr(attr)} LIKE '%$value'"
-      case StringContains(attr, value) => s"${escapeAttr(attr)} LIKE '%$value%'"
+      case StringStartsWith(attr, value) => likePredicate(attr, false, value, true)
+      case StringEndsWith(attr, value) => likePredicate(attr, true, value, false)
+      case StringContains(attr, value) => likePredicate(attr, true, value, true)
       case In(attr, value) if value.isEmpty =>
         s"CASE WHEN ${escapeAttr(attr)} IS NULL THEN NULL ELSE FALSE END"
       case In(attr, value) => s"${escapeAttr(attr)} IN (${compileValue(value)})"
