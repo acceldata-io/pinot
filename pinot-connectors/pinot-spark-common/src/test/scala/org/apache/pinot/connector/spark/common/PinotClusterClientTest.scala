@@ -202,6 +202,6 @@ class PinotClusterClientTest extends BaseTest {
     }
 
     // Verify the exception message
-    exception.getMessage should include(s"An error occurred while getting broker instances for table '$tableName'")
+    exception.getMessage should include(s"Failed to reach controller $controllerUrl while looking up brokers for Pinot table '$tableName'")
   }
 }
