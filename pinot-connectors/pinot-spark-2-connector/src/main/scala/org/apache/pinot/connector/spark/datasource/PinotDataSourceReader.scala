@@ -82,7 +82,8 @@ class PinotDataSourceReader(options: DataSourceOptions, userSchema: Option[Struc
       readParameters.queryOptions
     )
 
-    val routingTable = PinotClusterClient.getRoutingTable(readParameters.broker, scanQuery)
+    val routingTable = PinotClusterClient.getRoutingTable(
+      readParameters.broker, scanQuery, controllerUrl = Some(readParameters.controller))
 
     val instanceInfo : Map[String, InstanceInfo] = Map()
     val instanceInfoReader = (instance:String) => { // cached reader to reduce network round trips

@@ -38,6 +38,7 @@ private[pinot] object PinotClusterClient extends Logging {
   private val TIME_BOUNDARY_TEMPLATE = "%s://%s/debug/timeBoundary/%s"
   private val ROUTING_TABLE_TEMPLATE = "%s://%s/debug/routingTable/sql?query=%s"
   private val ROUTING_TABLE_SIMPLE_TEMPLATE = "%s://%s/debug/routingTable/%s"
+  private val SEGMENTS_TEMPLATE = "%s://%s/segments/%s?type=%s"
   // Stay under the broker's request-line limit after the URL path and encoding overhead.
   private val MAX_ROUTING_QUERY_LENGTH = 4000
   private val INSTANCES_API_TEMPLATE = "%s://%s/instances/%s"
@@ -170,7 +171,8 @@ private[pinot] object PinotClusterClient extends Logging {
                       useHttps: Boolean = false,
                       authHeader: Option[String] = None,
                       authToken: Option[String] = None,
-                      proxyEnabled: Boolean = false): Map[TableType, Map[String, List[String]]] = {
+                      proxyEnabled: Boolean = false,
+                      controllerUrl: Option[String] = None): Map[TableType, Map[String, List[String]]] = {
     val routingTables =
       if (scanQuery.isTableOffline) {
         val offlineRoutingTable =
@@ -192,12 +194,59 @@ private[pinot] object PinotClusterClient extends Logging {
         )
       }
 
-    // A table with no segments has an empty routing table. That is an empty read, not an error.
-    if (routingTables.values.forall(_.isEmpty)) {
-      logInfo(s"Routing table is empty for '${scanQuery.rawTableName}'; reading zero rows")
+    // An empty routing table is an empty read only when that table type has no segments.
+    // Servers down, or segments in error, also produce an empty routing table. Treat that as
+    // a failure so the job does not succeed with missing rows.
+    routingTables.foreach { case (tableType, routing) =>
+      if (routing.isEmpty) {
+        confirmNoSegments(controllerUrl, scanQuery.rawTableName, tableType, useHttps, authHeader, authToken,
+          proxyEnabled)
+      }
     }
 
     routingTables
+  }
+
+  /**
+   * Empty routing is safe only when the controller lists no segments for this table type.
+   */
+  private def confirmNoSegments(controllerUrl: Option[String],
+                                rawTableName: String,
+                                tableType: TableType,
+                                useHttps: Boolean,
+                                authHeader: Option[String],
+                                authToken: Option[String],
+                                proxyEnabled: Boolean): Unit = {
+    val controller = controllerUrl.filter(_.nonEmpty).getOrElse {
+      throw PinotException(
+        s"Routing table for $tableType '$rawTableName' is empty and no controller was available " +
+          "to confirm the table has no segments")
+    }
+    val hasSegments = Try {
+      val scheme = if (useHttps) "https" else "http"
+      val uri = new URI(String.format(SEGMENTS_TEMPLATE, scheme, controller, rawTableName, tableType.toString))
+      val response = if (proxyEnabled) {
+        HttpUtils.sendGetRequestWithProxyHeaders(uri, authHeader, authToken, "controller", controller)
+      } else {
+        HttpUtils.sendGetRequest(uri, authHeader, authToken)
+      }
+      val typeRef = new TypeReference[List[Map[String, List[String]]]] {}
+      val decoded = decodeTo(response, typeRef)
+      decoded != null && decoded.exists { byType =>
+        byType != null && byType.values.exists(segments => segments != null && segments.nonEmpty)
+      }
+    } match {
+      case Success(found) => found
+      case Failure(exception) =>
+        throw PinotException(
+          s"Routing table for $tableType '$rawTableName' is empty and the segment list could not be read",
+          exception)
+    }
+    if (hasSegments) {
+      throw PinotException(
+        s"Routing table for $tableType '$rawTableName' is empty but the table has segments")
+    }
+    logInfo(s"No $tableType segments for '$rawTableName'; reading zero rows")
   }
 
   /**
@@ -277,7 +326,7 @@ private[pinot] object PinotClusterClient extends Logging {
             }
             val fallbackUri = new URI(String.format(ROUTING_TABLE_SIMPLE_TEMPLATE, scheme, targetUrl, tableFromSql))
             val fallbackResponse = HttpUtils.sendGetRequest(fallbackUri, authHeader, authToken)
-            // An empty map means the table has no segments. The caller reads zero rows.
+            // The caller checks the controller segment list before treating an empty map as no data.
             decodeTo(fallbackResponse, classOf[Map[String, List[String]]])
           case _ =>
             throw PinotException(

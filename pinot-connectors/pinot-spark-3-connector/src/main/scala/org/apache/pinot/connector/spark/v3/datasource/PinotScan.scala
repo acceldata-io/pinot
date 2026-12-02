@@ -54,7 +54,9 @@ class PinotScan(
   override def toBatch: Batch = this
 
   override def planInputPartitions(): Array[InputPartition] = {
-    val routingTable = PinotClusterClient.getRoutingTable(readParameters.broker, query, readParameters.useHttps, readParameters.authHeader, readParameters.authToken, readParameters.proxyEnabled)
+    val routingTable = PinotClusterClient.getRoutingTable(
+      readParameters.broker, query, readParameters.useHttps, readParameters.authHeader,
+      readParameters.authToken, readParameters.proxyEnabled, Some(readParameters.controller))
 
     val instanceInfo : Map[String, InstanceInfo] = Map()
     val instanceInfoReader = (instance:String) => { // cached reader to reduce network round trips

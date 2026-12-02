@@ -124,11 +124,12 @@ class PinotClusterClientTest extends BaseTest {
     val serverPort = testServer.getAddress.getPort
     testServer.createContext("/debug/routingTable/sql", new HttpHandler {
       override def handle(exchange: HttpExchange): Unit = {
-        val response = "{}".getBytes("UTF-8")
-        exchange.sendResponseHeaders(200, response.length)
-        val os: OutputStream = exchange.getResponseBody
-        os.write(response)
-        os.close()
+        writeJson(exchange, "{}")
+      }
+    })
+    testServer.createContext("/segments/spc_empty", new HttpHandler {
+      override def handle(exchange: HttpExchange): Unit = {
+        writeJson(exchange, "[]")
       }
     })
     testServer.start()
@@ -139,11 +140,51 @@ class PinotClusterClientTest extends BaseTest {
         Some(TableType.OFFLINE),
         "SELECT * FROM spc_empty_OFFLINE LIMIT 10",
         "SELECT * FROM spc_empty_REALTIME LIMIT 10")
-      val routing = PinotClusterClient.getRoutingTable(s"localhost:$serverPort", query)
+      val routing = PinotClusterClient.getRoutingTable(
+        s"localhost:$serverPort", query, controllerUrl = Some(s"localhost:$serverPort"))
       routing(TableType.OFFLINE) shouldBe empty
     } finally {
       testServer.stop(0)
     }
+  }
+
+  test("getRoutingTable should fail when routing is empty but the table has segments") {
+    val testServer = HttpServer.create(new InetSocketAddress(0), 0)
+    val serverPort = testServer.getAddress.getPort
+    testServer.createContext("/debug/routingTable/sql", new HttpHandler {
+      override def handle(exchange: HttpExchange): Unit = {
+        writeJson(exchange, "{}")
+      }
+    })
+    testServer.createContext("/segments/spc_down", new HttpHandler {
+      override def handle(exchange: HttpExchange): Unit = {
+        writeJson(exchange, """[{"OFFLINE":["seg_0"]}]""")
+      }
+    })
+    testServer.start()
+
+    try {
+      val query = ScanQuery(
+        "spc_down",
+        Some(TableType.OFFLINE),
+        "SELECT * FROM spc_down_OFFLINE LIMIT 10",
+        "SELECT * FROM spc_down_REALTIME LIMIT 10")
+      val exception = intercept[PinotException] {
+        PinotClusterClient.getRoutingTable(
+          s"localhost:$serverPort", query, controllerUrl = Some(s"localhost:$serverPort"))
+      }
+      exception.getMessage should include("has segments")
+    } finally {
+      testServer.stop(0)
+    }
+  }
+
+  private def writeJson(exchange: HttpExchange, body: String): Unit = {
+    val response = body.getBytes("UTF-8")
+    exchange.sendResponseHeaders(200, response.length)
+    val os: OutputStream = exchange.getResponseBody
+    os.write(response)
+    os.close()
   }
 
   test("queryForRouting should keep a short query unchanged") {
