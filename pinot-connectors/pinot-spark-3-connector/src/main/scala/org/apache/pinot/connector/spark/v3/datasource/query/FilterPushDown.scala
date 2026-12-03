@@ -86,23 +86,12 @@ private[pinot] object FilterPushDown {
   }
 
   /**
-   * LIKE treats % and _ as wildcards and a quote ends the literal. Escape both, and escape
-   * backslash first so the ESCAPE character itself is not consumed.
+   * Pinot LIKE removes a trailing or leading % before it honors a backslash, so an escaped
+   * percent next to the wildcard added for a prefix, suffix, or substring is dropped.
+   * startsWith, endsWith, and contains compare the literal text.
    */
-  private def escapeLikeValue(value: String): String = {
-    value.replace("\\", "\\\\").replace("'", "''").replace("%", "\\%").replace("_", "\\_")
-  }
-
-  private def likePredicate(attr: String, prefixWildcard: Boolean, value: String, suffixWildcard: Boolean): String = {
-    val pattern = new StringBuilder
-    if (prefixWildcard) {
-      pattern.append('%')
-    }
-    pattern.append(escapeLikeValue(value))
-    if (suffixWildcard) {
-      pattern.append('%')
-    }
-    s"${escapeAttr(attr)} LIKE '${pattern.toString}' ESCAPE '\\'"
+  private def stringFunction(name: String, attr: String, value: String): String = {
+    s"$name(${escapeAttr(attr)}, '${escapeSql(value)}')"
   }
 
   private def compileValue(value: Any): Any = value match {
@@ -132,9 +121,9 @@ private[pinot] object FilterPushDown {
       case GreaterThanOrEqual(attr, value) => s"${escapeAttr(attr)} >= ${compileValue(value)}"
       case IsNull(attr) => s"${escapeAttr(attr)} IS NULL"
       case IsNotNull(attr) => s"${escapeAttr(attr)} IS NOT NULL"
-      case StringStartsWith(attr, value) => likePredicate(attr, false, value, true)
-      case StringEndsWith(attr, value) => likePredicate(attr, true, value, false)
-      case StringContains(attr, value) => likePredicate(attr, true, value, true)
+      case StringStartsWith(attr, value) => stringFunction("startsWith", attr, value)
+      case StringEndsWith(attr, value) => stringFunction("endsWith", attr, value)
+      case StringContains(attr, value) => stringFunction("contains", attr, value)
       case In(attr, value) if value.isEmpty =>
         s"CASE WHEN ${escapeAttr(attr)} IS NULL THEN NULL ELSE FALSE END"
       case In(attr, value) => s"${escapeAttr(attr)} IN (${compileValue(value)})"
