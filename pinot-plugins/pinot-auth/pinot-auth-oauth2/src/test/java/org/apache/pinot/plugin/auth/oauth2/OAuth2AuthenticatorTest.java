@@ -24,15 +24,18 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import org.apache.pinot.plugin.auth.spi.AuthCredential;
 import org.apache.pinot.plugin.auth.spi.AuthMethod;
 import org.apache.pinot.plugin.auth.spi.AuthMethodSelector;
+import org.apache.pinot.plugin.auth.spi.AuthMetrics;
 import org.apache.pinot.plugin.auth.spi.AuthenticationException;
 import org.apache.pinot.plugin.auth.spi.PinotAuthenticator;
 import org.apache.pinot.plugin.auth.spi.PinotPrincipal;
 import org.apache.pinot.plugin.auth.spi.SecretResolver;
 import org.apache.pinot.plugin.auth.spi.SingleMethodAuthentication;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.metrics.PinotMetricUtils;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
@@ -91,6 +94,36 @@ public class OAuth2AuthenticatorTest {
     props.put("handlers", "main");
     props.putAll(extra);
     return authenticator(props);
+  }
+
+  private static long cacheHits(String handler) {
+    return PinotMetricUtils.getPinotMetricsRegistry().newMeter(
+        PinotMetricUtils.makePinotMetricName(AuthMetrics.class,
+            AuthMetrics.PREFIX + AuthMetrics.handler(handler)
+                + "cacheHits"), "events", TimeUnit.SECONDS).count();
+  }
+
+  /// A JWT's signature check is cached by default (it cannot change before the token expires); 0 turns it off.
+  @Test
+  public void testJwtResultsCachedByDefault()
+      throws Exception {
+    String token = _idp.sign(_idp.claims(AUD).build());
+    Map<String, Object> props = handler("jwtcache", _idp, false);
+    props.put("handlers", "jwtcache");
+    OAuth2Authenticator cached = authenticator(props);
+    long before = cacheHits("jwtcache");
+    auth(cached, token);
+    auth(cached, token);
+    assertEquals(cacheHits("jwtcache") - before, 1);
+
+    Map<String, Object> off = handler("jwtnocache", _idp, false);
+    off.put("handlers", "jwtnocache");
+    off.put("handler.jwtnocache.cache.ttl.seconds", "0");
+    OAuth2Authenticator uncached = authenticator(off);
+    long beforeOff = cacheHits("jwtnocache");
+    auth(uncached, token);
+    auth(uncached, token);
+    assertEquals(cacheHits("jwtnocache") - beforeOff, 0);
   }
 
   private static PinotPrincipal auth(OAuth2Authenticator authenticator, String token) {

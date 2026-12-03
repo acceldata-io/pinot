@@ -27,7 +27,6 @@ import org.apache.pinot.common.request.PinotQuery;
 import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.sql.FilterKind;
-import org.apache.pinot.sql.parsers.CalciteSqlParser;
 
 /**
  * A query rewriter that applies Row-Level Security (RLS) filters to Pinot queries.
@@ -65,7 +64,7 @@ public class RlsFiltersRewriter implements QueryRewriter {
       return pinotQuery;
     }
 
-    Expression expression = CalciteSqlParser.compileToExpression(rowFilters);
+    Expression expression = RlsUtils.compileRowFilter(rowFilters);
     Expression existingFilterExpression = pinotQuery.getFilterExpression();
     if (existingFilterExpression != null) {
       Expression combinedFilterExpression =

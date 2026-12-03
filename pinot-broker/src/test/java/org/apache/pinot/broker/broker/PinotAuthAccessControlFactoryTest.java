@@ -23,6 +23,7 @@ import com.google.common.collect.Multimap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.ws.rs.NotAuthorizedException;
 import org.apache.pinot.broker.api.AccessControl;
 import org.apache.pinot.broker.api.HttpRequesterIdentity;
@@ -32,6 +33,8 @@ import org.apache.pinot.common.request.QuerySource;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.core.auth.authz.TestAuth;
+import org.apache.pinot.plugin.auth.spi.AuthCredential;
+import org.apache.pinot.plugin.auth.spi.PinotPrincipal;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.env.PinotConfiguration;
@@ -77,6 +80,77 @@ public class PinotAuthAccessControlFactoryTest {
     metadata.put("authorization", authorization);
     identity.setMetadata(metadata);
     return identity;
+  }
+
+  /// Counts the credential checks of the authentication method.
+  public static class CountingAuthenticator extends TestAuth.Authenticator {
+    static final AtomicInteger CHECKS = new AtomicInteger();
+
+    @Override
+    public PinotPrincipal authenticate(AuthCredential credential) {
+      CHECKS.incrementAndGet();
+      return super.authenticate(credential);
+    }
+  }
+
+  /// A query is checked several times with the same request identity (entry, table check, row filters): the credential
+  /// is validated once per request; another request, even with the same credential, is validated again; a rejected
+  /// credential is never remembered.
+  @Test
+  public void testCredentialCheckedOncePerRequest() {
+    Map<String, Object> settings = TestAuth.settings();
+    settings.put("pinot.auth.oauth2.authenticator.class", CountingAuthenticator.class.getName());
+    settings.put(CommonConstants.Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH, "true");
+    PinotAuthAccessControlFactory factory = new PinotAuthAccessControlFactory();
+    factory.init(new PinotConfiguration(settings));
+    AccessControl accessControl = factory.create();
+    CountingAuthenticator.CHECKS.set(0);
+
+    RequesterIdentity request = http("Bearer alice");
+    accessControl.authorize(request);
+    accessControl.authorize(request, Set.of("orders"));
+    accessControl.getRowColFilters(request, "orders");
+    assertEquals(CountingAuthenticator.CHECKS.get(), 1);
+
+    accessControl.authorize(http("Bearer alice"));
+    assertEquals(CountingAuthenticator.CHECKS.get(), 2);
+
+    RequesterIdentity rejected = http("Bearer bad");
+    expectThrows(NotAuthorizedException.class, () -> accessControl.authorize(rejected));
+    expectThrows(NotAuthorizedException.class, () -> accessControl.authorize(rejected));
+    assertEquals(CountingAuthenticator.CHECKS.get(), 4);
+  }
+
+  /// The principal is reused only while the request carries the credential it was validated from: a request whose
+  /// credential changes is validated again (and a now-invalid credential is refused).
+  @Test
+  public void testReusedPrincipalIsBoundToTheCredential() {
+    Map<String, Object> settings = TestAuth.settings();
+    settings.put("pinot.auth.oauth2.authenticator.class", CountingAuthenticator.class.getName());
+    settings.put(CommonConstants.Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH, "true");
+    PinotAuthAccessControlFactory factory = new PinotAuthAccessControlFactory();
+    factory.init(new PinotConfiguration(settings));
+    AccessControl accessControl = factory.create();
+    CountingAuthenticator.CHECKS.set(0);
+    TestAuth.Authorizer.ROW_FILTERS.put("bob default.orders", List.of("region = 'north'"));
+
+    HttpRequesterIdentity request = (HttpRequesterIdentity) http("Bearer alice");
+    accessControl.authorize(request);
+    assertTrue(accessControl.getRowColFilters(request, "orders").getRLSFilters().isEmpty());
+    assertEquals(CountingAuthenticator.CHECKS.get(), 1);
+
+    Multimap<String, String> changed = ArrayListMultimap.create();
+    changed.put("authorization", "Bearer bob");
+    request.setHttpHeaders(changed);
+    assertEquals(accessControl.getRowColFilters(request, "orders").getRLSFilters().orElseThrow(),
+        List.of("region = 'north'"));
+    assertEquals(CountingAuthenticator.CHECKS.get(), 2);
+
+    Multimap<String, String> bad = ArrayListMultimap.create();
+    bad.put("authorization", "Bearer bad");
+    request.setHttpHeaders(bad);
+    expectThrows(NotAuthorizedException.class, () -> accessControl.authorize(request));
+    TestAuth.Authorizer.ROW_FILTERS.clear();
   }
 
   @Test

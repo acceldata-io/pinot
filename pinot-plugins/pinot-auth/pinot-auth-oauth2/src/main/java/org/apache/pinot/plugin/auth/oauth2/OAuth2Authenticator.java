@@ -61,8 +61,11 @@ import org.apache.pinot.spi.plugin.PluginManager;
 ///   token decides and a rejection is final.
 ///
 /// Every handler runs guarded (see [GuardedHandler]): a failure or a timeout (`timeout.ms`, default 5000) rejects the
-/// token, it never lets it through; accepted results are cached for `cache.ttl.seconds` (default 60 for `java`, 0
-/// otherwise).
+/// token, it never lets it through; accepted results are cached for `cache.ttl.seconds` (default 60 for `jwt`,
+/// `google` and `java`; never beyond the token's expiry; `introspection` and `http` handlers cache themselves). A JWT
+/// cannot be revoked before it expires, so caching its accepted signature check changes nothing but the cost; the
+/// only difference is that a signing key removed from the provider's key set is still honoured for up to the cache
+/// time. `jwt` and `google` handlers run on the caller's thread (local checks).
 ///
 /// Settings (`pinot.auth.oauth2.*`):
 /// - `token.schemes`: comma-separated `Authorization` schemes accepted in addition to `Bearer`, for clients of an
@@ -164,6 +167,7 @@ public class OAuth2Authenticator implements PinotAuthenticator {
     String issuer;
     long defaultCacheSeconds = 0;
     boolean cacheDisabled = false;
+    boolean inline = false;
     switch (type) {
       case JwtTokenHandler.TYPE:
       case GoogleHandlerPreset.TYPE: {
@@ -173,6 +177,9 @@ public class OAuth2Authenticator implements PinotAuthenticator {
         jwt.init(new SimpleHandlerContext(name, jwtConfig, secretResolver));
         handler = jwt;
         issuer = jwt.getIssuer();
+        // Local signature check: cache accepted tokens (until min(ttl, exp)) and run it on the caller's thread
+        defaultCacheSeconds = 60;
+        inline = true;
         break;
       }
       case IntrospectionTokenHandler.TYPE: {
@@ -221,7 +228,7 @@ public class OAuth2Authenticator implements PinotAuthenticator {
     }
     GuardedHandler guarded = new GuardedHandler(name, handler, classLoader, _executor,
         handlerConfig.getProperty("timeout.ms", 5000L),
-        cacheDisabled ? 0 : handlerConfig.getProperty("cache.ttl.seconds", defaultCacheSeconds) * 1000);
+        cacheDisabled ? 0 : handlerConfig.getProperty("cache.ttl.seconds", defaultCacheSeconds) * 1000, inline);
     _allHandlers.add(guarded);
     _mappers.put(guarded, new IdentityMapper(name, handlerConfig));
     boolean hasIssuer = issuer != null && !issuer.trim().isEmpty();

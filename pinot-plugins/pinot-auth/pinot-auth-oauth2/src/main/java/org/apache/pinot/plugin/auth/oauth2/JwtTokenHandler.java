@@ -80,7 +80,13 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 /// - `user.claim` (default `sub`), `groups.claim` (default `groups`)
 /// - `jwks.cache.ttl.seconds` (default 21600), `jwks.min.refetch.seconds` (default 60): keys are cached and refetched
 ///   for an unknown key id at most once per interval
-/// - `http.connect.timeout.ms`, `http.read.timeout.ms` (default 5000), `http.size.limit.bytes` (default 1048576)
+/// - `http.connect.timeout.ms`, `http.read.timeout.ms` (default 5000), `http.size.limit.bytes` (default 1048576).
+///   The handler runs on the request's own thread (its checks are local), so these two timeouts bound a key set fetch;
+///   lower them to answer sooner when the provider does not respond
+/// - `cache.ttl.seconds` (read by [OAuth2Authenticator], default 60): an accepted token's result is reused until
+///   min(this, the token's `exp`). A JWT cannot be revoked before it expires, so this changes only the cost; a signing
+///   key removed from the provider's key set stays honoured for up to this long (keys themselves are cached for
+///   `jwks.cache.ttl.seconds`). `0` checks every request
 public class JwtTokenHandler implements OAuthTokenHandler {
   public static final String TYPE = "jwt";
   static final String DEFAULT_ALGORITHMS = "RS256,RS384,RS512,PS256,ES256,ES384";
