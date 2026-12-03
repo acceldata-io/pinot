@@ -64,9 +64,9 @@ class FilterPushDownTest extends BaseTest {
     val expectedOutput =
       s"""("attr1" = 1) AND ("attr2" IN ('1', '2', '''5''')) AND ("attr3" < 1) AND ("attr4" <= 3) AND ("attr5" > 10) AND """ +
         s"""("attr6" >= 15) AND (NOT ("attr7" = '1')) AND (("attr8" < 10) AND ("attr9" <= 3)) AND """ +
-        s"""(("attr10" = 'hello') OR ("attr11" >= 13)) AND ("attr12" LIKE '%pinot%' ESCAPE '\\') AND ("attr13" IN (10, 20)) AND """ +
+        s"""(("attr10" = 'hello') OR ("attr11" >= 13)) AND (contains("attr12", 'pinot')) AND ("attr13" IN (10, 20)) AND """ +
         s"""(NOT ("attr20" != '123' OR "attr20" IS NULL OR '123' IS NULL) OR ("attr20" IS NULL AND '123' IS NULL)) AND """ +
-        s"""("attr14" IS NULL) AND ("attr15" IS NOT NULL) AND ("attr16" LIKE 'pinot1%' ESCAPE '\\') AND ("attr17" LIKE '%pinot2' ESCAPE '\\') AND """ +
+        s"""("attr14" IS NULL) AND ("attr15" IS NOT NULL) AND (startsWith("attr16", 'pinot1')) AND (endsWith("attr17", 'pinot2')) AND """ +
         s"""("attr18" = '2020-01-01 00:00:15.0') AND ("attr19" < '2020-01-01') AND """ +
         s"""("attr22" = 10.5)"""
 
@@ -81,7 +81,7 @@ class FilterPushDownTest extends BaseTest {
     whereClause.get shouldEqual expectedOutput
   }
 
-  test("String filters escape quotes and LIKE wildcards") {
+  test("String filters use literal Pinot functions") {
     val whereClause = FilterPushDown.compileFiltersToSqlWhereClause(Array(
       StringStartsWith("s", "a%"),
       StringEndsWith("s", "') OR ('a'='a"),
@@ -89,8 +89,8 @@ class FilterPushDownTest extends BaseTest {
       StringContains("s", "a_b")
     ))
     whereClause.get shouldEqual
-      """("s" LIKE 'a\%%' ESCAPE '\') AND ("s" LIKE '%'') OR (''a''=''a' ESCAPE '\') AND """ +
-        """("s" LIKE '%O''Brien%' ESCAPE '\') AND ("s" LIKE '%a\_b%' ESCAPE '\')"""
+      """(startsWith("s", 'a%')) AND (endsWith("s", ''') OR (''a''=''a')) AND """ +
+        """(contains("s", 'O''Brien')) AND (contains("s", 'a_b'))"""
   }
 
   test("Array equality is not pushed into Pinot SQL") {

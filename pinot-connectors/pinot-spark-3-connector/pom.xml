@@ -234,5 +234,10 @@
       <groupId>org.apache.pinot</groupId>
       <artifactId>pinot-spark-common</artifactId>
     </dependency>
+    <!-- Default PinotMetricsFactory. Yammer stays available through pinot-spark-common. -->
+    <dependency>
+      <groupId>org.apache.pinot</groupId>
+      <artifactId>pinot-dropwizard</artifactId>
+    </dependency>
   </dependencies>
 </project>
