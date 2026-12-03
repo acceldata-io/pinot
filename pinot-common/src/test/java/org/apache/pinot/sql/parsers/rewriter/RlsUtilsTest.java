@@ -19,10 +19,14 @@
 package org.apache.pinot.sql.parsers.rewriter;
 
 import java.util.List;
+import org.apache.pinot.common.request.Expression;
+import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotEquals;
+import static org.testng.Assert.assertNotSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
@@ -43,5 +47,27 @@ public class RlsUtilsTest {
     assertEquals(e.getRowFilter(), "AirlineID = = '19805'");
     assertTrue(e.getMessage().contains("orders"));
     assertFalse(e.getMessage().contains("= ="), "the message is for the client: " + e.getMessage());
+  }
+
+  /// A row filter is parsed once; every caller gets its own copy, equal to a fresh parse, that it may modify.
+  @Test
+  public void testCompiledRowFilterIsAPrivateCopy() {
+    String filter = "region = 'south' AND amount < 100";
+    Expression first = RlsUtils.compileRowFilter(filter);
+    assertEquals(first, CalciteSqlParser.compileToExpression(filter));
+    first.getFunctionCall().setOperator("OR");
+    Expression second = RlsUtils.compileRowFilter(filter);
+    assertNotSame(second, first);
+    assertNotEquals(second, first);
+    assertEquals(second, CalciteSqlParser.compileToExpression(filter));
+  }
+
+  /// A filter that does not parse is refused every time (never remembered as valid).
+  @Test
+  public void testInvalidRowFilterRefusedEveryTime() {
+    for (int i = 0; i < 2; i++) {
+      expectThrows(RlsUtils.InvalidRowFilterException.class,
+          () -> RlsUtils.combineRowFilters("orders", List.of("AirlineID = = '19805'")));
+    }
   }
 }

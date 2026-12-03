@@ -86,8 +86,8 @@ Rules that keep a custom handler safe – the tests check them, keep them when y
 - Use only the JDK, the SPI, `org.apache.pinot.spi.env` and SLF4J from Pinot. Anything else (Jackson, an HTTP
   library) must be in your jar or next to it in the handler directory: the handler class loader does not expose
   Pinot's own libraries.
-- Keep `validate` fast: results are cached per token (`cache.ttl.seconds`, default 60 for `java` handlers), but the
-  first call for a token is on the request path.
+- Keep `validate` fast: results are cached per token (`cache.ttl.seconds`, default 60 for `java`, `jwt` and `google`
+  handlers, never beyond the token's expiry), but the first call for a token is on the request path.
 
 ## 3. Build
 

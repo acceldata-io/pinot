@@ -23,8 +23,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.Base64;
-import java.util.LinkedHashMap;
-import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -42,8 +41,17 @@ import org.slf4j.LoggerFactory;
 
 /// Wraps every token handler so that no handler can let a request through by failing: a handler exception or error,
 /// or a call that exceeds `timeout.ms`, becomes a rejection (HTTP 401), never an accepted token. Optionally caches
-/// accepted results by token hash for `cache.ttl.seconds`, never beyond the token's expiry. Calls run with the
-/// handler's own class loader as context class loader. Thread-safe.
+/// accepted results by token hash for `cache.ttl.seconds`, never beyond the token's expiry; the cache is lock-free so
+/// that concurrent requests do not queue on it. Calls run with the handler's own class loader as context class loader.
+///
+/// A handler that only computes locally (`inline`, e.g. a JWT signature check against an already fetched key set) runs
+/// on the caller's thread: a hand-off to another thread would only add a context switch, and its remote calls (key set
+/// fetches) have their own connect and read timeouts. Every other handler runs on the guard's executor under
+/// `timeout.ms`.
+///
+/// Metrics (`pinot.auth.oauth2.handler.<name>.*`): `accepted` / `rejected` / `unavailable` count calls of the handler
+/// itself, `cacheHits` the requests answered from the cache, so the requests a handler accepted are
+/// `accepted + cacheHits`. Thread-safe.
 final class GuardedHandler {
   private static final Logger LOGGER = LoggerFactory.getLogger(GuardedHandler.class);
   private static final int MAX_CACHE_ENTRIES = 10_000;
@@ -58,12 +66,8 @@ final class GuardedHandler {
   private final String _metrics;
   private final String _challenge =
       AuthenticationException.challengeFor(AuthMethod.OAUTH2) + ", error=\"invalid_token\"";
-  private final Map<String, CachedIdentity> _cache = new LinkedHashMap<String, CachedIdentity>(16, 0.75f, true) {
-    @Override
-    protected boolean removeEldestEntry(Map.Entry<String, CachedIdentity> eldest) {
-      return size() > MAX_CACHE_ENTRIES;
-    }
-  };
+  private final boolean _inline;
+  private final ConcurrentHashMap<String, CachedIdentity> _cache = new ConcurrentHashMap<>();
 
   private static final class CachedIdentity {
     final TokenIdentity _identity;
@@ -77,6 +81,11 @@ final class GuardedHandler {
 
   GuardedHandler(String name, OAuthTokenHandler handler, ClassLoader classLoader, ExecutorService executor,
       long timeoutMs, long cacheTtlMs) {
+    this(name, handler, classLoader, executor, timeoutMs, cacheTtlMs, false);
+  }
+
+  GuardedHandler(String name, OAuthTokenHandler handler, ClassLoader classLoader, ExecutorService executor,
+      long timeoutMs, long cacheTtlMs, boolean inline) {
     _name = name;
     _metrics = AuthMetrics.handler(name);
     _handler = handler;
@@ -84,6 +93,7 @@ final class GuardedHandler {
     _executor = executor;
     _timeoutMs = timeoutMs;
     _cacheTtlMs = cacheTtlMs;
+    _inline = inline;
   }
 
   String getName() {
@@ -97,21 +107,23 @@ final class GuardedHandler {
     String key = _cacheTtlMs > 0 ? hash(token) : null;
     long now = System.currentTimeMillis();
     if (key != null) {
-      synchronized (_cache) {
-        CachedIdentity cached = _cache.get(key);
-        if (cached != null && cached._validUntilMs > now) {
+      CachedIdentity cached = _cache.get(key);
+      if (cached != null) {
+        if (cached._validUntilMs > now) {
           AuthMetrics.mark(_metrics + "cacheHits");
           return cached._identity;
         }
+        _cache.remove(key, cached);
       }
     }
     TokenIdentity identity = measuredCall(token);
     if (key != null && identity != null) {
       long until = Math.min(now + _cacheTtlMs, identity.getExpiresAt().toEpochMilli());
       if (until > now) {
-        synchronized (_cache) {
-          _cache.put(key, new CachedIdentity(identity, until));
+        if (_cache.size() >= MAX_CACHE_ENTRIES) {
+          evict(now);
         }
+        _cache.put(key, new CachedIdentity(identity, until));
       }
     }
     // Safety net for custom handlers that return an identity long past its expiry; the clock skew matches the jwt
@@ -144,8 +156,19 @@ final class GuardedHandler {
     }
   }
 
+  /// Bounds the cache: drops expired entries, and everything when it is still full (entries are re-validated on use).
+  private void evict(long now) {
+    _cache.entrySet().removeIf(e -> e.getValue()._validUntilMs <= now);
+    if (_cache.size() >= MAX_CACHE_ENTRIES) {
+      _cache.clear();
+    }
+  }
+
   @Nullable
   private TokenIdentity call(String token) {
+    if (_inline) {
+      return callInline(token);
+    }
     Future<TokenIdentity> result = _executor.submit(() -> {
       Thread thread = Thread.currentThread();
       ClassLoader previous = thread.getContextClassLoader();
@@ -173,6 +196,30 @@ final class GuardedHandler {
       LOGGER.warn("Token handler {} failed; rejecting the request", _name, cause);
       throw new AuthenticationException("Token handler error (" + _name + ")", _challenge);
     }
+  }
+
+  /// The same guarantees as the executor path, on the caller's thread: any failure other than a rejection is a
+  /// rejection, never a pass.
+  @Nullable
+  private TokenIdentity callInline(String token) {
+    Thread thread = Thread.currentThread();
+    ClassLoader previous = thread.getContextClassLoader();
+    thread.setContextClassLoader(_classLoader);
+    try {
+      return _handler.validate(token);
+    } catch (AuthenticationException e) {
+      throw e;
+    } catch (RuntimeException | LinkageError e) {
+      LOGGER.warn("Token handler {} failed; rejecting the request", _name, e);
+      throw new AuthenticationException("Token handler error (" + _name + ")", _challenge);
+    } finally {
+      thread.setContextClassLoader(previous);
+    }
+  }
+
+  /// Accepted results currently cached (for tests)
+  int cachedResults() {
+    return _cache.size();
   }
 
   void close() {

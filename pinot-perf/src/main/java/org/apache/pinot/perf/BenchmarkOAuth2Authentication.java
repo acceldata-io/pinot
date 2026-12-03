@@ -91,6 +91,9 @@ public class BenchmarkOAuth2Authentication {
 
   private HttpServer _server;
   private OAuth2Authenticator _jwt;
+  private OAuth2Authenticator _jwtCached;
+  private java.util.concurrent.ExecutorService _hop;
+  private com.nimbusds.jose.crypto.RSASSAVerifier _verifier;
   private OAuth2Authenticator _introspection;
   private OAuth2Authenticator _http;
   private NativeAuthorizer _authorizer;
@@ -139,6 +142,11 @@ public class BenchmarkOAuth2Authentication {
     jwt.put("handler.bench.audiences", AUDIENCE);
     jwt.put("handler.bench.jwks.url", issuer + "/certs");
     _jwt = authenticator(jwt);
+    Map<String, Object> jwtCached = new HashMap<>(jwt);
+    jwtCached.put("handler.bench.cache.ttl.seconds", "60");
+    _jwtCached = authenticator(jwtCached);
+    _hop = Executors.newCachedThreadPool();
+    _verifier = new com.nimbusds.jose.crypto.RSASSAVerifier(key.toRSAPublicKey());
 
     Map<String, Object> introspection = new HashMap<>();
     introspection.put("handlers", "bench");
@@ -198,6 +206,7 @@ public class BenchmarkOAuth2Authentication {
     // Every JWT once, so the key set is loaded and the JIT has seen the path before measurement
     for (AuthCredential token : _jwtTokens) {
       check(_jwt.authenticate(token));
+      check(_jwtCached.authenticate(token));
     }
   }
 
@@ -232,6 +241,8 @@ public class BenchmarkOAuth2Authentication {
   @TearDown(Level.Trial)
   public void tearDown() {
     _jwt.close();
+    _jwtCached.close();
+    _hop.shutdownNow();
     _introspection.close();
     _http.close();
     _server.stop(0);
@@ -250,6 +261,41 @@ public class BenchmarkOAuth2Authentication {
       throw new IllegalStateException("denied: " + decision);
     }
     return _authorizer.getRowFilters(principal, "default", "orders");
+  }
+
+  /// The broker authenticates the same credential four times per single-stage query today.
+  @Benchmark
+  public PinotPrincipal jwtFourTimesPerQuery(Cursor cursor) {
+    AuthCredential token = _jwtTokens[cursor.next(TOKENS)];
+    _jwt.authenticate(token);
+    _jwt.authenticate(token);
+    _jwt.authenticate(token);
+    return _jwt.authenticate(token);
+  }
+
+  /// Accepted JWTs cached by token hash (cache.ttl.seconds=60), all tokens already seen.
+  @Benchmark
+  public PinotPrincipal jwtCached(Cursor cursor) {
+    return _jwtCached.authenticate(_jwtTokens[cursor.next(TOKENS)]);
+  }
+
+  /// Parts of one JWT authentication: issuer pre-parse, signature check, and the handler-thread hop.
+  @Benchmark
+  public String partIssuerParse(Cursor cursor)
+      throws Exception {
+    return com.nimbusds.jwt.JWTParser.parse(_jwtTokens[cursor.next(TOKENS)].getValue()).getJWTClaimsSet().getIssuer();
+  }
+
+  @Benchmark
+  public boolean partRs256Verify(Cursor cursor)
+      throws Exception {
+    return SignedJWT.parse(_jwtTokens[cursor.next(TOKENS)].getValue()).verify(_verifier);
+  }
+
+  @Benchmark
+  public Object partThreadHop()
+      throws Exception {
+    return _hop.submit(() -> Boolean.TRUE).get(5, TimeUnit.SECONDS);
   }
 
   @Benchmark

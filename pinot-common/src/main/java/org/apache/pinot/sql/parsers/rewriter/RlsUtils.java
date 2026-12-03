@@ -18,16 +18,42 @@
  */
 package org.apache.pinot.sql.parsers.rewriter;
 
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import org.apache.pinot.common.request.Expression;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
 
 
 public class RlsUtils {
+  // Row filters come from the access policy, so the same few texts are applied to every query of a principal: each
+  // text is parsed once. Only filters that parse are kept; a filter that does not parse is parsed (and refused) again.
+  private static final int MAX_PARSED_FILTERS = 1000;
+  private static final Cache<String, Expression> PARSED_FILTERS =
+      CacheBuilder.newBuilder().maximumSize(MAX_PARSED_FILTERS).build();
 
   private RlsUtils() {
+  }
+
+  /**
+   * The parsed form of a row filter, as {@link CalciteSqlParser#compileToExpression(String)} returns it. A filter text
+   * is parsed only the first time; every call returns a copy that the caller may modify (e.g. by combining it into the
+   * query's filter).
+   */
+  public static Expression compileRowFilter(String rowFilter) {
+    return parsedRowFilter(rowFilter).deepCopy();
+  }
+
+  private static Expression parsedRowFilter(String rowFilter) {
+    Expression parsed = PARSED_FILTERS.getIfPresent(rowFilter);
+    if (parsed == null) {
+      parsed = CalciteSqlParser.compileToExpression(rowFilter);
+      PARSED_FILTERS.put(rowFilter, parsed);
+    }
+    return parsed;
   }
 
   public static String buildRlsFilterKey(String tableName) {
@@ -54,7 +80,7 @@ public class RlsUtils {
   public static String combineRowFilters(String tableName, List<String> rowFilters) {
     for (String rowFilter : rowFilters) {
       try {
-        CalciteSqlParser.compileToExpression(rowFilter);
+        parsedRowFilter(rowFilter);
       } catch (RuntimeException e) {
         throw new InvalidRowFilterException(tableName, rowFilter, e);
       }

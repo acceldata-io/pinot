@@ -18,11 +18,14 @@
  */
 package org.apache.pinot.broker.broker;
 
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 import javax.ws.rs.NotAuthorizedException;
 import javax.ws.rs.core.HttpHeaders;
@@ -86,12 +89,33 @@ public class PinotAuthAccessControlFactory extends AccessControlFactory {
     return _accessControl;
   }
 
-  /// Thread-safe: all state is the thread-safe enforcer.
+  /// Thread-safe: the enforcer is thread-safe and the per-request principals are a concurrent cache.
   static final class PinotAuthAccessControl implements AccessControl {
     private static final String QUERY_ACCESS_TYPE = "query";
+    /// Upper bound for reusing a request's principal; a request object normally lives for far less
+    static final long REQUEST_PRINCIPAL_SECONDS = 10;
 
     private final AccessEnforcer _enforcer;
     private final boolean _rowFiltersApplied;
+    // A query is checked several times (entry, table check, row filters) with the same RequesterIdentity, which the
+    // broker creates for each request. The credential is validated once per identity object and the principal reused
+    // for the rest of that request only: keys are held weakly and compared by identity, so another request, even with
+    // the same credential, is always validated again; and the principal is reused only while the identity still
+    // carries the very credential it was validated from. HttpHeaders are never used as keys: an injected HttpHeaders
+    // can be a proxy shared by all requests.
+    private final Cache<RequesterIdentity, ValidatedCredential> _requestPrincipals = CacheBuilder.newBuilder()
+        .weakKeys().expireAfterWrite(REQUEST_PRINCIPAL_SECONDS, TimeUnit.SECONDS).build();
+
+    /// A principal and the exact credential it was validated from.
+    private static final class ValidatedCredential {
+      final String _credential;
+      final PinotPrincipal _principal;
+
+      ValidatedCredential(String credential, PinotPrincipal principal) {
+        _credential = credential;
+        _principal = principal;
+      }
+    }
     // Tables already reported as refused for unapplied row filters (one warning per table, not per query)
     private final Set<String> _reportedUnfilteredTables = ConcurrentHashMap.newKeySet();
 
@@ -187,7 +211,17 @@ public class PinotAuthAccessControlFactory extends AccessControlFactory {
 
     private PinotPrincipal authenticate(RequesterIdentity requesterIdentity) {
       Collection<String> values = AccessControlFactory.extractAuthorizationTokens(requesterIdentity);
-      return authenticate(values == null || values.isEmpty() ? null : values.iterator().next());
+      String credential = values == null || values.isEmpty() ? null : values.iterator().next();
+      if (requesterIdentity == null || credential == null) {
+        return authenticate(credential);
+      }
+      ValidatedCredential known = _requestPrincipals.getIfPresent(requesterIdentity);
+      if (known != null && known._credential.equals(credential)) {
+        return known._principal;
+      }
+      PinotPrincipal principal = authenticate(credential);
+      _requestPrincipals.put(requesterIdentity, new ValidatedCredential(credential, principal));
+      return principal;
     }
 
     private PinotPrincipal authenticate(@Nullable String authorization) {
