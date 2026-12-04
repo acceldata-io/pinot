@@ -61,6 +61,10 @@ private[pinot] object PinotClusterClient extends Logging {
           case e: HttpStatusCodeException if e.isStatusCodeNotFound =>
             throw PinotException(
               s"Pinot table '$rawTableName' was not found at controller $controllerUrl. Check `table`.", e)
+          case e: HttpStatusCodeException =>
+            throw PinotException(
+              s"Controller $controllerUrl returned HTTP ${e.statusCode} while reading the schema for " +
+                s"Pinot table '$rawTableName'", e)
           case _ =>
             throw PinotException(
               s"Failed to reach controller $controllerUrl while reading the schema for Pinot table '$rawTableName'",
