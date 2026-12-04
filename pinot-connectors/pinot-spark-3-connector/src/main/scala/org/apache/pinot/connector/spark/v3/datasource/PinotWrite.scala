@@ -39,7 +39,8 @@ class PinotWrite(
   /**
    * A path-only write cannot see the table. When `controller` is set, reject a DataFrame
    * that would store a different type than the column Pinot already has. HTTP 404 means
-   * the table schema does not exist yet, so the DataFrame schema is used.
+   * the table schema does not exist yet, so the DataFrame schema is used. Authentication
+   * failures, other HTTP errors, and connection failures fail the write.
    */
   private def validateAgainstExistingTable(): Unit = {
     val tableSchema = try {

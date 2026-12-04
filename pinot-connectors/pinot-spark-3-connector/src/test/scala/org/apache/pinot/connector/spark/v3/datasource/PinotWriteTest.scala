@@ -18,12 +18,17 @@
  */
 package org.apache.pinot.connector.spark.v3.datasource
 
+import com.sun.net.httpserver.{HttpExchange, HttpHandler, HttpServer}
+import org.apache.pinot.connector.spark.common.{HttpStatusCodeException, PinotException}
 import org.apache.pinot.spi.data.Schema
 import org.apache.spark.sql.connector.write.LogicalWriteInfo
-import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{DataType, LongType, StringType, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
+
+import java.io.OutputStream
+import java.net.{InetSocketAddress, ServerSocket}
 
 import scala.collection.JavaConverters._
 
@@ -85,6 +90,85 @@ class PinotWriteTest extends AnyFunSuite with Matchers {
         |}
         |""".stripMargin)
     pinotWrite.pinotSchema shouldEqual expectedPinotSchema
+  }
+
+  test("A missing table schema lets the write use the DataFrame schema") {
+    withSchemaResponse("new_table", 404, "") { controller =>
+      val pinotWrite = new PinotWrite(writeInfo("new_table", controller, StringType))
+      pinotWrite.pinotSchema.getFieldSpecFor("v").getDataType.name() shouldEqual "STRING"
+    }
+  }
+
+  test("Controller authentication failure fails the write and is not a missing table") {
+    withSchemaResponse("secure_table", 401, "unauthorized") { controller =>
+      val exception = intercept[PinotException] {
+        new PinotWrite(writeInfo("secure_table", controller, StringType))
+      }
+      exception.getMessage should include(s"Controller $controller returned HTTP 401")
+      exception.getMessage should include("Pinot table 'secure_table'")
+      exception.throwable match {
+        case status: HttpStatusCodeException => status.isStatusCodeNotFound shouldBe false
+        case other => fail(s"Expected HttpStatusCodeException, got $other")
+      }
+    }
+  }
+
+  test("An unreachable controller fails the write and is not a missing table") {
+    val socket = new ServerSocket(0)
+    val controller = s"127.0.0.1:${socket.getLocalPort}"
+    socket.close()
+
+    val exception = intercept[PinotException] {
+      new PinotWrite(writeInfo("testTable", controller, StringType))
+    }
+    exception.getMessage should include(
+      s"Failed to reach controller $controller while reading the schema for Pinot table 'testTable'")
+    exception.throwable should not be a[HttpStatusCodeException]
+  }
+
+  test("A type mismatch from the controller schema rejects the write") {
+    val schema = """{"schemaName":"typed_table","dimensionFieldSpecs":[{"name":"v","dataType":"INT"}]}"""
+    withSchemaResponse("typed_table", 200, schema) { controller =>
+      val exception = intercept[IllegalArgumentException] {
+        new PinotWrite(writeInfo("typed_table", controller, StringType))
+      }
+      exception.getMessage should include("Column 'v' is single-value INT")
+      exception.getMessage should include("writes single-value STRING")
+    }
+  }
+
+  private def writeInfo(table: String, controller: String, valueType: DataType): LogicalWriteInfo = {
+    val options = Map(
+      "table" -> table,
+      "path" -> "/path/to/save",
+      "controller" -> controller
+    )
+    val schema = StructType(Seq(StructField("v", valueType)))
+    new TestLogicalWriteInfo(new CaseInsensitiveStringMap(options.asJava), schema)
+  }
+
+  private def withSchemaResponse(tableName: String, statusCode: Int, body: String)(testBody: String => Unit): Unit = {
+    val testServer = HttpServer.create(new InetSocketAddress(0), 0)
+    val serverPort = testServer.getAddress.getPort
+    testServer.createContext(s"/tables/$tableName/schema", new HttpHandler {
+      override def handle(exchange: HttpExchange): Unit = {
+        val response = body.getBytes("UTF-8")
+        exchange.sendResponseHeaders(statusCode, if (response.isEmpty) -1 else response.length)
+        if (response.nonEmpty) {
+          val os: OutputStream = exchange.getResponseBody
+          os.write(response)
+          os.close()
+        } else {
+          exchange.getResponseBody.close()
+        }
+      }
+    })
+    testServer.start()
+    try {
+      testBody(s"localhost:$serverPort")
+    } finally {
+      testServer.stop(0)
+    }
   }
 }
 
