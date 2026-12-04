@@ -23,7 +23,7 @@ import org.apache.pinot.connector.spark.common.query.ScanQuery
 import org.apache.pinot.spi.config.table.TableType
 
 import java.io.OutputStream
-import java.net.InetSocketAddress
+import java.net.{InetSocketAddress, ServerSocket}
 
 class PinotClusterClientTest extends BaseTest {
 
@@ -192,6 +192,73 @@ class PinotClusterClientTest extends BaseTest {
     PinotClusterClient.queryForRouting(sql) shouldEqual sql
   }
 
+  test("getTableSchema names a missing table when the controller returns HTTP 404") {
+    withSchemaStatus("new_table", 404, "") { controllerUrl =>
+      val exception = intercept[PinotException] {
+        PinotClusterClient.getTableSchema(controllerUrl, "new_table")
+      }
+      exception.getMessage should include(
+        s"Pinot table 'new_table' was not found at controller $controllerUrl")
+      exception.throwable match {
+        case status: HttpStatusCodeException => status.isStatusCodeNotFound shouldBe true
+        case other => fail(s"Expected HttpStatusCodeException, got $other")
+      }
+    }
+  }
+
+  test("getTableSchema names the HTTP status when the controller rejects the request") {
+    withSchemaStatus("secure_table", 401, "unauthorized") { controllerUrl =>
+      val exception = intercept[PinotException] {
+        PinotClusterClient.getTableSchema(controllerUrl, "secure_table")
+      }
+      exception.getMessage should include(
+        s"Controller $controllerUrl returned HTTP 401 while reading the schema for Pinot table 'secure_table'")
+      exception.throwable match {
+        case status: HttpStatusCodeException =>
+          status.statusCode shouldEqual 401
+          status.isStatusCodeNotFound shouldBe false
+        case other => fail(s"Expected HttpStatusCodeException, got $other")
+      }
+    }
+  }
+
+  test("getTableSchema names an unreachable controller when the connection fails") {
+    val socket = new ServerSocket(0)
+    val controllerUrl = s"127.0.0.1:${socket.getLocalPort}"
+    socket.close()
+
+    val exception = intercept[PinotException] {
+      PinotClusterClient.getTableSchema(controllerUrl, "testTable")
+    }
+    exception.getMessage should include(
+      s"Failed to reach controller $controllerUrl while reading the schema for Pinot table 'testTable'")
+    exception.throwable should not be a[HttpStatusCodeException]
+  }
+
+  private def withSchemaStatus(tableName: String, statusCode: Int, body: String)(testBody: String => Unit): Unit = {
+    val testServer = HttpServer.create(new InetSocketAddress(0), 0)
+    val serverPort = testServer.getAddress.getPort
+    testServer.createContext(s"/tables/$tableName/schema", new HttpHandler {
+      override def handle(exchange: HttpExchange): Unit = {
+        val response = body.getBytes("UTF-8")
+        exchange.sendResponseHeaders(statusCode, if (response.isEmpty) -1 else response.length)
+        if (response.nonEmpty) {
+          val os: OutputStream = exchange.getResponseBody
+          os.write(response)
+          os.close()
+        } else {
+          exchange.getResponseBody.close()
+        }
+      }
+    })
+    testServer.start()
+    try {
+      testBody(s"localhost:$serverPort")
+    } finally {
+      testServer.stop(0)
+    }
+  }
+
   test("getBrokerInstances should throw PinotException on HttpUtils failure") {
     // Test that getBrokerInstances handles failures by using an unreachable endpoint
     val tableName = "testTable"
@@ -202,6 +269,6 @@ class PinotClusterClientTest extends BaseTest {
     }
 
     // Verify the exception message
-    exception.getMessage should include(s"An error occurred while getting broker instances for table '$tableName'")
+    exception.getMessage should include(s"Failed to reach controller $controllerUrl while looking up brokers for Pinot table '$tableName'")
   }
 }

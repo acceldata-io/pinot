@@ -313,4 +313,44 @@ class PinotDataSourceReadOptionsTest extends BaseTest {
     wrongException.getMessage shouldEqual "Unknown `tableType`: OFFLINEE"
   }
 
+  test("Invalid numeric and boolean options name the option and the value") {
+    def options(extra: (String, String)*): java.util.Map[String, String] = {
+      (Map(
+        PinotDataSourceReadOptions.CONFIG_TABLE_NAME -> "tbl",
+        PinotDataSourceReadOptions.CONFIG_TABLE_TYPE -> "OFFLINE",
+        PinotDataSourceReadOptions.CONFIG_BROKER -> "localhost:8000"
+      ) ++ extra).asJava
+    }
+
+    val zeroSplit = intercept[IllegalArgumentException] {
+      PinotDataSourceReadOptions.from(options(PinotDataSourceReadOptions.CONFIG_SEGMENTS_PER_SPLIT -> "0"))
+    }
+    zeroSplit.getMessage shouldEqual "segmentsPerSplit must be a positive integer, got '0'"
+
+    val negativeSplit = intercept[IllegalArgumentException] {
+      PinotDataSourceReadOptions.from(options(PinotDataSourceReadOptions.CONFIG_SEGMENTS_PER_SPLIT -> "-1"))
+    }
+    negativeSplit.getMessage shouldEqual "segmentsPerSplit must be a positive integer, got '-1'"
+
+    val textSplit = intercept[IllegalArgumentException] {
+      PinotDataSourceReadOptions.from(options(PinotDataSourceReadOptions.CONFIG_SEGMENTS_PER_SPLIT -> "abc"))
+    }
+    textSplit.getMessage shouldEqual "segmentsPerSplit must be an integer, got 'abc'"
+
+    val textTimeout = intercept[IllegalArgumentException] {
+      PinotDataSourceReadOptions.from(options(PinotDataSourceReadOptions.CONFIG_PINOT_SERVER_TIMEOUT_MS -> "abc"))
+    }
+    textTimeout.getMessage shouldEqual "pinotServerTimeoutMs must be an integer, got 'abc'"
+
+    val negativeTimeout = intercept[IllegalArgumentException] {
+      PinotDataSourceReadOptions.from(options(PinotDataSourceReadOptions.CONFIG_PINOT_SERVER_TIMEOUT_MS -> "-5"))
+    }
+    negativeTimeout.getMessage shouldEqual "pinotServerTimeoutMs must be a positive integer, got '-5'"
+
+    val badBoolean = intercept[IllegalArgumentException] {
+      PinotDataSourceReadOptions.from(options(PinotDataSourceReadOptions.CONFIG_USE_PUSH_DOWN_FILTERS -> "maybe"))
+    }
+    badBoolean.getMessage shouldEqual "usePushDownFilters must be true or false, got 'maybe'"
+  }
+
 }

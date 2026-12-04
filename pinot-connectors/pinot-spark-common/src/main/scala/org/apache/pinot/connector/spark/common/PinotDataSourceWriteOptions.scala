@@ -31,6 +31,7 @@ object PinotDataSourceWriteOptions {
   val CONFIG_TIME_COLUMN_NAME = "timeColumnName"
   val CONFIG_TIME_FORMAT = "timeFormat"
   val CONFIG_TIME_GRANULARITY = "timeGranularity"
+  val CONFIG_CONTROLLER = "controller"
 
   private[pinot] def from(options: util.Map[String, String]): PinotDataSourceWriteOptions = {
     if (!options.containsKey(CONFIG_TABLE_NAME)) {
@@ -50,6 +51,7 @@ object PinotDataSourceWriteOptions {
     val timeColumnName = options.getOrDefault(CONFIG_TIME_COLUMN_NAME, null)
     val timeFormat = options.getOrDefault(CONFIG_TIME_FORMAT, null)
     val timeGranularity = options.getOrDefault(CONFIG_TIME_GRANULARITY, null)
+    val controller = Option(options.get(CONFIG_CONTROLLER)).filter(_.nonEmpty).orNull
 
     if (tableName == null) {
       throw new IllegalArgumentException("Table name is required")
@@ -79,7 +81,8 @@ object PinotDataSourceWriteOptions {
       invertedIndexColumns,
       noDictionaryColumns,
       bloomFilterColumns,
-      rangeIndexColumns
+      rangeIndexColumns,
+      controller
     )
   }
 }
@@ -95,5 +98,6 @@ private[pinot] case class PinotDataSourceWriteOptions(
                                                        invertedIndexColumns: Array[String],
                                                        noDictionaryColumns: Array[String],
                                                        bloomFilterColumns: Array[String],
-                                                       rangeIndexColumns: Array[String]
+                                                       rangeIndexColumns: Array[String],
+                                                       controller: String = null
                                                      )

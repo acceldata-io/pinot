@@ -57,10 +57,19 @@ private[pinot] object PinotClusterClient extends Logging {
         logDebug(s"Pinot schema received successfully for table '$rawTableName'")
         response
       case Failure(exception) =>
-        throw PinotException(
-          s"An error occurred while getting Pinot schema for table '$rawTableName'",
-          exception
-        )
+        exception match {
+          case e: HttpStatusCodeException if e.isStatusCodeNotFound =>
+            throw PinotException(
+              s"Pinot table '$rawTableName' was not found at controller $controllerUrl. Check `table`.", e)
+          case e: HttpStatusCodeException =>
+            throw PinotException(
+              s"Controller $controllerUrl returned HTTP ${e.statusCode} while reading the schema for " +
+                s"Pinot table '$rawTableName'", e)
+          case _ =>
+            throw PinotException(
+              s"Failed to reach controller $controllerUrl while reading the schema for Pinot table '$rawTableName'",
+              exception)
+        }
     }
   }
 
@@ -106,10 +115,16 @@ private[pinot] object PinotClusterClient extends Logging {
         logDebug(s"Broker instances received successfully for table '$tableName'")
         result
       case Failure(exception) =>
-        throw PinotException(
-          s"An error occurred while getting broker instances for table '$tableName'",
-          exception
-        )
+        exception match {
+          case e: HttpStatusCodeException if e.isStatusCodeNotFound =>
+            throw PinotException(
+              s"Pinot table '$tableName' was not found at controller $controllerUrl. Check `table` and `tableType`.",
+              e)
+          case _ =>
+            throw PinotException(
+              s"Failed to reach controller $controllerUrl while looking up brokers for Pinot table '$tableName'",
+              exception)
+        }
     }
   }
 
@@ -272,7 +287,7 @@ private[pinot] object PinotClusterClient extends Logging {
         decodedResponse
       case Failure(exception) =>
         throw PinotException(
-          s"An error occurred while reading instance info for: '$instance'",
+          s"Failed to reach controller $controllerUrl while reading instance '$instance'",
           exception
         )
     }
@@ -325,12 +340,23 @@ private[pinot] object PinotClusterClient extends Logging {
               throw PinotException(s"Failed to parse table name from SQL for routing fallback: '$sql'", e)
             }
             val fallbackUri = new URI(String.format(ROUTING_TABLE_SIMPLE_TEMPLATE, scheme, targetUrl, tableFromSql))
-            val fallbackResponse = HttpUtils.sendGetRequest(fallbackUri, authHeader, authToken)
-            // The caller checks the controller segment list before treating an empty map as no data.
-            decodeTo(fallbackResponse, classOf[Map[String, List[String]]])
+            try {
+              val fallbackResponse = HttpUtils.sendGetRequest(fallbackUri, authHeader, authToken)
+              // The caller checks the controller segment list before treating an empty map as no data.
+              decodeTo(fallbackResponse, classOf[Map[String, List[String]]])
+            } catch {
+              case fallback: HttpStatusCodeException if fallback.isStatusCodeNotFound =>
+                throw PinotException(
+                  s"Broker $brokerUrl returned HTTP 404 for table '$tableFromSql'. Check `table` and `tableType`.",
+                  fallback)
+              case other: Exception =>
+                throw PinotException(
+                  s"Failed to reach broker $brokerUrl while reading the routing table for '$tableFromSql'",
+                  other)
+            }
           case _ =>
             throw PinotException(
-              s"An error occurred while getting routing table for query, '$sql'",
+              s"Failed to reach broker $brokerUrl while reading the routing table for query '$sql'",
               exception
             )
         }
