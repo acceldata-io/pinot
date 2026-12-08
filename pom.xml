@@ -161,7 +161,7 @@
     <zkclient.version>0.11</zkclient.version>
     <jackson.version>2.22.2</jackson.version>
     <zookeeper.version>3.8.4.${odp.release.version}</zookeeper.version>
-    <async-http-client.version>3.0.10</async-http-client.version>
+    <async-http-client.version>3.0.14</async-http-client.version>
     <jersey.version>2.47</jersey.version>
     <hk2.version>2.6.1</hk2.version>
     <swagger.version>1.6.16</swagger.version>
