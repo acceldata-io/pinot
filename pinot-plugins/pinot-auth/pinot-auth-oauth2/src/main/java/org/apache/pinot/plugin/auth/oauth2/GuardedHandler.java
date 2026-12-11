@@ -43,9 +43,10 @@ import org.slf4j.LoggerFactory;
 /// Wraps every token handler so that no handler can let a request through by failing: a handler exception or error,
 /// or a call that exceeds `timeout.ms`, becomes a rejection (HTTP 401), never an accepted token. Optionally caches
 /// accepted results by token hash for `cache.ttl.seconds`, never beyond the token's expiry; the cache is lock-free so
-/// that concurrent requests do not queue on it. With the cache on, a token is checked by one call at a time: requests
-/// that miss the cache while a call for the same token is running wait for that call's answer instead of calling the
-/// provider themselves, so an expiring entry does not send every concurrent request to the identity provider at once.
+/// that concurrent requests do not queue on it. A token is checked by one call at a time, with this cache on and always
+/// for handlers that call the provider (introspection and http cache by themselves): requests that arrive while a call
+/// for the same token is running wait for that call's answer instead of calling the provider themselves, so an
+/// expiring cache entry does not send every concurrent request to the identity provider at once.
 /// Calls run with the handler's own class loader as context class loader.
 ///
 /// A handler that only computes locally (`inline`, e.g. a JWT signature check against an already fetched key set) runs
@@ -110,9 +111,11 @@ final class GuardedHandler {
   /// @throws AuthenticationException when the token is rejected, the handler fails or it times out
   @Nullable
   TokenIdentity validate(String token) {
-    String key = _cacheTtlMs > 0 ? hash(token) : null;
+    // Calls are shared per token whenever the handler may call the provider: with this cache on, and for remote
+    // handlers that cache by themselves (introspection, http), whose own caches expire the same way
+    String key = _cacheTtlMs > 0 || !_inline ? hash(token) : null;
     long now = System.currentTimeMillis();
-    if (key != null) {
+    if (key != null && _cacheTtlMs > 0) {
       CachedIdentity cached = _cache.get(key);
       if (cached != null) {
         if (cached._validUntilMs > now) {
@@ -144,7 +147,7 @@ final class GuardedHandler {
     }
     try {
       TokenIdentity identity = measuredCall(token);
-      if (identity != null) {
+      if (identity != null && _cacheTtlMs > 0) {
         long until = Math.min(now + _cacheTtlMs, identity.getExpiresAt().toEpochMilli());
         if (until > now) {
           if (_cache.size() >= MAX_CACHE_ENTRIES) {

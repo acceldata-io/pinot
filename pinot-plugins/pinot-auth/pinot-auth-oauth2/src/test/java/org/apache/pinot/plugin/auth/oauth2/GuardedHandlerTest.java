@@ -238,4 +238,23 @@ public class GuardedHandlerTest {
     }
     assertEquals(blocking._calls.get(), 2);
   }
+
+  /// Introspection and http handlers cache by themselves (this cache off): concurrent requests still share one call
+  @Test
+  public void testRemoteHandlerWithoutThisCacheSharesConcurrentCalls()
+      throws Exception {
+    Blocking blocking = new Blocking();
+    GuardedHandler handler = new GuardedHandler("self-caching", blocking, getClass().getClassLoader(), _executor, 5000,
+        0, false);
+    List<Future<Object>> results = validateConcurrently(handler, "same", 16);
+    awaitWaiters(handler, blocking);
+    blocking._release.countDown();
+    for (Future<Object> result : results) {
+      assertTrue(result.get(10, TimeUnit.SECONDS) instanceof TokenIdentity);
+    }
+    assertEquals(blocking._calls.get(), 1);
+    assertEquals(handler.cachedResults(), 0, "nothing cached here: the handler keeps its own cache");
+    handler.validate("same");
+    assertEquals(blocking._calls.get(), 2, "the next request after the shared call calls the handler again");
+  }
 }
