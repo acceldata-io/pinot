@@ -130,7 +130,7 @@
                   <goal>single</goal>
                 </goals>
                 <configuration>
-                  <finalName>apache-pinot-${project.version}-src</finalName>
+                  <finalName>pinot-${project.version}-src</finalName>
                   <tarLongFileMode>posix</tarLongFileMode>
                   <descriptors>
                     <descriptor>${pinot.root}/pinot-distribution/pinot-source-assembly.xml</descriptor>
@@ -159,7 +159,7 @@
                 </goals>
                 <phase>package</phase>
                 <configuration>
-                  <finalName>apache-pinot-${project.version}-bin</finalName>
+                  <finalName>pinot-${project.version}-bin</finalName>
                   <appendAssemblyId>false</appendAssemblyId>
                   <attach>false</attach>
                   <descriptors>
@@ -198,7 +198,7 @@
                   <executable>ln</executable>
                   <arguments>
                     <argument>-sfn</argument>
-                    <argument>${project.basedir}/target/apache-pinot-${project.version}-bin/apache-pinot-${project.version}-bin</argument>
+                    <argument>${project.basedir}/target/pinot-${project.version}-bin/pinot-${project.version}-bin</argument>
                     <argument>${project.basedir}/../build</argument>
                   </arguments>
                 </configuration>
