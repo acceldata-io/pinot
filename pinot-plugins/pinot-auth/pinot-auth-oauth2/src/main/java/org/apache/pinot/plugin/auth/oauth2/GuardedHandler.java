@@ -23,6 +23,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -42,7 +43,10 @@ import org.slf4j.LoggerFactory;
 /// Wraps every token handler so that no handler can let a request through by failing: a handler exception or error,
 /// or a call that exceeds `timeout.ms`, becomes a rejection (HTTP 401), never an accepted token. Optionally caches
 /// accepted results by token hash for `cache.ttl.seconds`, never beyond the token's expiry; the cache is lock-free so
-/// that concurrent requests do not queue on it. Calls run with the handler's own class loader as context class loader.
+/// that concurrent requests do not queue on it. With the cache on, a token is checked by one call at a time: requests
+/// that miss the cache while a call for the same token is running wait for that call's answer instead of calling the
+/// provider themselves, so an expiring entry does not send every concurrent request to the identity provider at once.
+/// Calls run with the handler's own class loader as context class loader.
 ///
 /// A handler that only computes locally (`inline`, e.g. a JWT signature check against an already fetched key set) runs
 /// on the caller's thread: a hand-off to another thread would only add a context switch, and its remote calls (key set
@@ -50,8 +54,8 @@ import org.slf4j.LoggerFactory;
 /// `timeout.ms`.
 ///
 /// Metrics (`pinot.auth.oauth2.handler.<name>.*`): `accepted` / `rejected` / `unavailable` count calls of the handler
-/// itself, `cacheHits` the requests answered from the cache, so the requests a handler accepted are
-/// `accepted + cacheHits`. Thread-safe.
+/// itself, `cacheHits` the requests answered from the cache or from a call already running for the same token, so the
+/// requests a handler accepted are `accepted + cacheHits`. Thread-safe.
 final class GuardedHandler {
   private static final Logger LOGGER = LoggerFactory.getLogger(GuardedHandler.class);
   private static final int MAX_CACHE_ENTRIES = 10_000;
@@ -68,6 +72,8 @@ final class GuardedHandler {
       AuthenticationException.challengeFor(AuthMethod.OAUTH2) + ", error=\"invalid_token\"";
   private final boolean _inline;
   private final ConcurrentHashMap<String, CachedIdentity> _cache = new ConcurrentHashMap<>();
+  // Calls running now, by token hash: the first request that misses the cache runs the call, the others wait for it
+  private final ConcurrentHashMap<String, CompletableFuture<TokenIdentity>> _inFlight = new ConcurrentHashMap<>();
 
   private static final class CachedIdentity {
     final TokenIdentity _identity;
@@ -116,16 +122,7 @@ final class GuardedHandler {
         _cache.remove(key, cached);
       }
     }
-    TokenIdentity identity = measuredCall(token);
-    if (key != null && identity != null) {
-      long until = Math.min(now + _cacheTtlMs, identity.getExpiresAt().toEpochMilli());
-      if (until > now) {
-        if (_cache.size() >= MAX_CACHE_ENTRIES) {
-          evict(now);
-        }
-        _cache.put(key, new CachedIdentity(identity, until));
-      }
-    }
+    TokenIdentity identity = key != null ? callOnce(key, token, now) : measuredCall(token);
     // Safety net for custom handlers that return an identity long past its expiry; the clock skew matches the jwt
     // handler's default so a token accepted within the skew is not rejected here
     if (identity != null
@@ -133,6 +130,62 @@ final class GuardedHandler {
       throw new AuthenticationException("Invalid token (" + _name + "): expired", _challenge);
     }
     return identity;
+  }
+
+  /// Runs one handler call per token at a time. The request that registers the call runs it, caches an accepted result
+  /// and only then deregisters, so a later request finds the cache; requests that arrive meanwhile wait for the same
+  /// answer. A rejection, failure or timeout reaches every waiting request as a rejection and is not cached.
+  @Nullable
+  private TokenIdentity callOnce(String key, String token, long now) {
+    CompletableFuture<TokenIdentity> mine = new CompletableFuture<>();
+    CompletableFuture<TokenIdentity> running = _inFlight.putIfAbsent(key, mine);
+    if (running != null) {
+      return awaitRunningCall(running);
+    }
+    try {
+      TokenIdentity identity = measuredCall(token);
+      if (identity != null) {
+        long until = Math.min(now + _cacheTtlMs, identity.getExpiresAt().toEpochMilli());
+        if (until > now) {
+          if (_cache.size() >= MAX_CACHE_ENTRIES) {
+            evict(now);
+          }
+          _cache.put(key, new CachedIdentity(identity, until));
+        }
+      }
+      mine.complete(identity);
+      return identity;
+    } catch (RuntimeException | Error e) {
+      mine.completeExceptionally(e);
+      throw e;
+    } finally {
+      _inFlight.remove(key, mine);
+    }
+  }
+
+  /// Waits for the call another request is running for the same token. A guarded call ends within `timeout.ms`, so the
+  /// wait is bounded a little beyond it; an inline call is bounded by the handler's own connect and read timeouts.
+  @Nullable
+  private TokenIdentity awaitRunningCall(CompletableFuture<TokenIdentity> running) {
+    try {
+      TokenIdentity identity = _inline ? running.get() : running.get(_timeoutMs + 1000, TimeUnit.MILLISECONDS);
+      if (identity != null) {
+        AuthMetrics.mark(_metrics + "cacheHits");
+      }
+      return identity;
+    } catch (TimeoutException e) {
+      throw new AuthenticationException("Identity provider timeout (" + _name + ")", _challenge);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new AuthenticationException("Interrupted while checking the token (" + _name + ")", _challenge);
+    } catch (ExecutionException e) {
+      Throwable cause = e.getCause();
+      if (cause instanceof AuthenticationException) {
+        throw (AuthenticationException) cause;
+      }
+      // Any other failure of the shared call is a rejection, never a pass
+      throw new AuthenticationException("Token handler error (" + _name + ")", _challenge);
+    }
   }
 
   /// Calls the handler and records the outcome: accepted, rejected, or unavailable (provider failure or timeout).
@@ -215,6 +268,11 @@ final class GuardedHandler {
     } finally {
       thread.setContextClassLoader(previous);
     }
+  }
+
+  /// Handler calls currently running (for tests)
+  int runningCalls() {
+    return _inFlight.size();
   }
 
   /// Accepted results currently cached (for tests)

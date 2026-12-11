@@ -19,10 +19,15 @@
 package org.apache.pinot.plugin.auth.oauth2;
 
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pinot.plugin.auth.spi.AuthenticationException;
@@ -39,8 +44,8 @@ import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
 
-/// [GuardedHandler]: local handlers run on the caller's thread with the same failure guarantees as guarded ones, and
-/// the result cache is bounded.
+/// [GuardedHandler]: local handlers run on the caller's thread with the same failure guarantees as guarded ones, the
+/// result cache is bounded, and concurrent requests with the same token share one handler call.
 public class GuardedHandlerTest {
   private final ExecutorService _executor = Executors.newCachedThreadPool();
 
@@ -100,5 +105,137 @@ public class GuardedHandlerTest {
       handler.validate("token-" + i);
     }
     assertTrue(handler.cachedResults() <= 10_000, "cache size " + handler.cachedResults());
+  }
+
+  /// Blocks every call until released, counts calls; "boom" fails after the release, "slow" never answers in time.
+  private static final class Blocking implements OAuthTokenHandler {
+    final AtomicInteger _calls = new AtomicInteger();
+    final CountDownLatch _entered = new CountDownLatch(1);
+    final CountDownLatch _release = new CountDownLatch(1);
+
+    @Override
+    public void init(HandlerContext context) {
+    }
+
+    @Override
+    public TokenIdentity validate(String token) {
+      _calls.incrementAndGet();
+      _entered.countDown();
+      try {
+        if (token.equals("slow")) {
+          Thread.sleep(10_000);
+        }
+        _release.await(10, TimeUnit.SECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IllegalStateException("interrupted");
+      }
+      if (token.equals("boom")) {
+        throw new IllegalStateException("provider down");
+      }
+      return new TokenIdentity("alice", Set.of(), Set.of(), Instant.now().plusSeconds(600), null, Map.of());
+    }
+  }
+
+  private List<Future<Object>> validateConcurrently(GuardedHandler handler, String token, int requests) {
+    ExecutorService clients = Executors.newFixedThreadPool(requests);
+    List<Future<Object>> results = new ArrayList<>();
+    for (int i = 0; i < requests; i++) {
+      results.add(clients.submit(() -> {
+        try {
+          return handler.validate(token);
+        } catch (AuthenticationException e) {
+          return e;
+        }
+      }));
+    }
+    clients.shutdown();
+    return results;
+  }
+
+  /// Every request with the same token waits until the first one's call is running, then all requests must still be
+  /// unanswered: proves they are parked on the shared call and not calling the handler themselves.
+  private static void awaitWaiters(GuardedHandler handler, Blocking blocking)
+      throws InterruptedException {
+    assertTrue(blocking._entered.await(10, TimeUnit.SECONDS), "handler never called");
+    assertEquals(handler.runningCalls(), 1);
+    Thread.sleep(200);
+  }
+
+  @Test
+  public void testConcurrentMissesShareOneCall()
+      throws Exception {
+    Blocking blocking = new Blocking();
+    GuardedHandler handler = new GuardedHandler("shared", blocking, getClass().getClassLoader(), _executor, 5000,
+        60_000);
+    List<Future<Object>> results = validateConcurrently(handler, "same", 32);
+    awaitWaiters(handler, blocking);
+    blocking._release.countDown();
+    for (Future<Object> result : results) {
+      Object identity = result.get(10, TimeUnit.SECONDS);
+      assertTrue(identity instanceof TokenIdentity, String.valueOf(identity));
+      assertEquals(((TokenIdentity) identity).getUser(), "alice");
+    }
+    assertEquals(blocking._calls.get(), 1);
+    assertEquals(handler.runningCalls(), 0);
+    handler.validate("same");
+    assertEquals(blocking._calls.get(), 1, "cached after the shared call");
+  }
+
+  @Test
+  public void testSharedFailureRejectsEveryWaiterAndIsNotCached()
+      throws Exception {
+    Blocking blocking = new Blocking();
+    GuardedHandler handler = new GuardedHandler("failing", blocking, getClass().getClassLoader(), _executor, 5000,
+        60_000);
+    List<Future<Object>> results = validateConcurrently(handler, "boom", 16);
+    awaitWaiters(handler, blocking);
+    blocking._release.countDown();
+    for (Future<Object> result : results) {
+      Object outcome = result.get(10, TimeUnit.SECONDS);
+      assertTrue(outcome instanceof AuthenticationException, String.valueOf(outcome));
+    }
+    assertEquals(blocking._calls.get(), 1);
+    assertEquals(handler.runningCalls(), 0);
+    expectThrows(AuthenticationException.class, () -> handler.validate("boom"));
+    assertEquals(blocking._calls.get(), 2, "a failure is not cached: the next request calls again");
+  }
+
+  @Test
+  public void testSharedTimeoutRejectsEveryWaiter()
+      throws Exception {
+    Blocking blocking = new Blocking();
+    GuardedHandler handler = new GuardedHandler("timing-out", blocking, getClass().getClassLoader(), _executor, 300,
+        60_000);
+    List<Future<Object>> results = validateConcurrently(handler, "slow", 16);
+    for (Future<Object> result : results) {
+      Object outcome = result.get(10, TimeUnit.SECONDS);
+      assertTrue(outcome instanceof AuthenticationException, String.valueOf(outcome));
+      assertTrue(((AuthenticationException) outcome).getMessage().contains("Identity provider timeout (timing-out)"),
+          ((AuthenticationException) outcome).getMessage());
+    }
+    assertEquals(blocking._calls.get(), 1);
+    assertEquals(handler.runningCalls(), 0);
+  }
+
+  @Test
+  public void testDifferentTokensCallSeparately()
+      throws Exception {
+    Blocking blocking = new Blocking();
+    GuardedHandler handler = new GuardedHandler("separate", blocking, getClass().getClassLoader(), _executor, 5000,
+        60_000);
+    List<Future<Object>> first = validateConcurrently(handler, "token-a", 4);
+    List<Future<Object>> second = validateConcurrently(handler, "token-b", 4);
+    assertTrue(blocking._entered.await(10, TimeUnit.SECONDS));
+    Thread.sleep(200);
+    assertEquals(handler.runningCalls(), 2);
+    blocking._release.countDown();
+    for (Future<Object> result : first) {
+      assertTrue(result.get(10, TimeUnit.SECONDS) instanceof TokenIdentity);
+    }
+    for (Future<Object> result : second) {
+      assertTrue(result.get(10, TimeUnit.SECONDS) instanceof TokenIdentity);
+    }
+    assertEquals(blocking._calls.get(), 2);
   }
 }
