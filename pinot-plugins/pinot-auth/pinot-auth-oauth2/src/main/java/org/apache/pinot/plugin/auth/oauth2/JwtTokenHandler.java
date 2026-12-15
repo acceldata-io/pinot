@@ -81,18 +81,25 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 /// - `accept.id.tokens`: default false; OpenID Connect ID tokens (carrying `nonce`, `at_hash` or `c_hash`) are rejected
 ///   unless set
 /// - `user.claim` (default `sub`), `groups.claim` (default `groups`)
-/// - `jwks.cache.ttl.seconds` (default 21600), `jwks.min.refetch.seconds` (default 60): keys are cached and refetched
-///   for an unknown key id at most once per interval
+/// - `jwks.cache.ttl.seconds` (default 900), `jwks.min.refetch.seconds` (default 60): the provider's key set is
+///   cached for the first and fetched again after it; a token with an unknown key id triggers a fetch at most once per
+///   the second. A key the provider removes (e.g. after a key compromise) is still honoured until the cached key set
+///   expires, so keep the first short
 /// - `http.connect.timeout.ms`, `http.read.timeout.ms` (default 5000), `http.size.limit.bytes` (default 1048576).
 ///   The handler runs on the request's own thread (its checks are local), so these two timeouts bound a key set fetch;
 ///   lower them to answer sooner when the provider does not respond
 /// - `cache.ttl.seconds` (read by [OAuth2Authenticator], default 60): an accepted token's result is reused until
-///   min(this, the token's `exp`). A JWT cannot be revoked before it expires, so this changes only the cost; a signing
-///   key removed from the provider's key set stays honoured for up to this long (keys themselves are cached for
-///   `jwks.cache.ttl.seconds`). `0` checks every request
+///   min(this, the token's `exp`). A JWT cannot be revoked before it expires, so this changes only the cost. `0` checks
+///   every request
+///
+/// How long a signing key the provider removed stays honoured, with the defaults: up to `jwks.cache.ttl.seconds`
+/// (900 s) for new tokens signed with it, as the cached key set still holds it, plus up to `cache.ttl.seconds` (60 s)
+/// for a token whose check was already cached. Lower both to drop a removed key sooner, at the cost of more key set
+/// fetches and signature checks.
 public class JwtTokenHandler implements OAuthTokenHandler {
   public static final String TYPE = "jwt";
   static final String DEFAULT_ALGORITHMS = "RS256,RS384,RS512,PS256,ES256,ES384";
+  static final long DEFAULT_JWKS_CACHE_TTL_SECONDS = 900;
   private static final Set<String> ID_TOKEN_CLAIMS = Set.of("nonce", "at_hash", "c_hash");
 
   private String _name;
@@ -103,6 +110,8 @@ public class JwtTokenHandler implements OAuthTokenHandler {
   private Map<String, String> _requiredClaims;
   private DefaultJWTProcessor<SecurityContext> _processor;
   private String _challenge;
+  /// How long the key set is cached, or 0 for a handler with a shared secret (no key set).
+  private long _jwksCacheTtlMs;
 
   @Override
   public void init(HandlerContext context) {
@@ -162,7 +171,8 @@ public class JwtTokenHandler implements OAuthTokenHandler {
       _processor.setJWSKeySelector(new JWSVerificationKeySelector<>(hmac, new ImmutableSecret<>(secret)));
     } else {
       URL jwksUrl = jwksUrl(config, retriever);
-      long ttlMs = config.getProperty("jwks.cache.ttl.seconds", 21600L) * 1000;
+      long ttlMs = config.getProperty("jwks.cache.ttl.seconds", DEFAULT_JWKS_CACHE_TTL_SECONDS) * 1000;
+      _jwksCacheTtlMs = ttlMs;
       long minRefetchMs = config.getProperty("jwks.min.refetch.seconds", 60L) * 1000;
       JWKSource<SecurityContext> keys = JWKSourceBuilder.<SecurityContext>create(jwksUrl, retriever)
           .cache(ttlMs, Math.min(readTimeout + connectTimeout, ttlMs))
@@ -181,6 +191,11 @@ public class JwtTokenHandler implements OAuthTokenHandler {
         new JWTClaimsSet.Builder().issuer(_issuer).build(), requiredClaimNames, null);
     claimsVerifier.setMaxClockSkew(config.getProperty("clock.skew.seconds", 60));
     _processor.setJWTClaimsSetVerifier(claimsVerifier);
+  }
+
+  /// How long the provider's key set is cached, in milliseconds (0 without a key set).
+  long getJwksCacheTtlMs() {
+    return _jwksCacheTtlMs;
   }
 
   /// The issuer this handler accepts; the router sends a JWT only to the handler of its issuer.

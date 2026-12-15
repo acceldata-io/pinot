@@ -186,6 +186,24 @@ public class OAuth2AuthenticatorTest {
     assertTrue(e.getMessage().contains("iss"), e.getMessage());
   }
 
+  /// A key the provider removed must stop being honoured within minutes, not hours: the key set cache defaults to
+  /// 900 s and can be set.
+  @Test
+  public void testKeySetCacheDefault() {
+    Map<String, Object> props = new HashMap<>();
+    props.put("issuer", _idp._issuer);
+    props.put("audiences", AUD);
+    props.put("jwks.url", _idp.jwksUrl());
+    props.put("allow.insecure", "true");
+    JwtTokenHandler handler = new JwtTokenHandler();
+    handler.init(new SimpleHandlerContext("keys", new PinotConfiguration(props), SECRETS));
+    assertEquals(handler.getJwksCacheTtlMs(), 900_000L);
+    props.put("jwks.cache.ttl.seconds", "120");
+    JwtTokenHandler configured = new JwtTokenHandler();
+    configured.init(new SimpleHandlerContext("keys", new PinotConfiguration(props), SECRETS));
+    assertEquals(configured.getJwksCacheTtlMs(), 120_000L);
+  }
+
   @Test
   public void testAlgorithmRules()
       throws Exception {

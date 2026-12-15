@@ -70,7 +70,8 @@ import org.apache.pinot.spi.plugin.PluginManager;
 /// once as "Identity provider unavailable" (401, counted as `unavailable`) instead of starting more threads. A JWT
 /// cannot be revoked before it expires, so caching its accepted signature check changes nothing but the cost; the
 /// only difference is that a signing key removed from the provider's key set is still honoured for up to the cache
-/// time. `jwt` and `google` handlers run on the caller's thread (local checks).
+/// time, on top of the handler's key set cache (`jwks.cache.ttl.seconds`, default 900 s, see [JwtTokenHandler]).
+/// `jwt` and `google` handlers run on the caller's thread (local checks).
 ///
 /// Settings (`pinot.auth.oauth2.*`):
 /// - `token.schemes`: comma-separated `Authorization` schemes accepted in addition to `Bearer`, for clients of an
