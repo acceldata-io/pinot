@@ -144,6 +144,8 @@ public class HttpTokenHandlerTest {
     settings.put("map.expiresAt", "$.expiresAt");
     settings.put("map.attribute.tenant", "$.data.tid");
     settings.put("http.timeout.ms", "500");
+    // The mock provider is plain http
+    settings.put("allow.insecure", "true");
     return settings;
   }
 

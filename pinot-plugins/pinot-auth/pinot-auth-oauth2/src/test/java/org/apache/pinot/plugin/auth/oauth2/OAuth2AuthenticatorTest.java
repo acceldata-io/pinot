@@ -77,6 +77,8 @@ public class OAuth2AuthenticatorTest {
     props.put("handler." + name + ".type", "jwt");
     props.put("handler." + name + ".issuer", idp._issuer);
     props.put("handler." + name + ".audiences", AUD + ",other");
+    // The test provider is plain http on localhost
+    props.put("handler." + name + ".allow.insecure", "true");
     if (!discovery) {
       props.put("handler." + name + ".jwks.url", idp.jwksUrl());
     }
@@ -177,6 +179,7 @@ public class OAuth2AuthenticatorTest {
     props.put("issuer", "https://expected.example.com");
     props.put("audiences", AUD);
     props.put("jwks.url", _idp.jwksUrl());
+    props.put("allow.insecure", "true");
     handler.init(new SimpleHandlerContext("direct", new PinotConfiguration(props), SECRETS));
     AuthenticationException e = expectThrows(AuthenticationException.class,
         () -> handler.validate(_idp.sign(_idp.claims(AUD).build())));

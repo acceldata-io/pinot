@@ -50,7 +50,8 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 /// client id Pinot's `google` handler accepts). Google ID tokens live one hour.
 ///
 /// Settings: `credentials.file` (service account key file in JSON, readable only by the Pinot user),
-/// `target.audience` (required), `token.url` (default: the key file's `token_uri`), `http.timeout.ms` (default 5000).
+/// `target.audience` (required), `token.url` (default: the key file's `token_uri`; https only unless
+/// `allow.insecure=true`, for a test token endpoint only), `http.timeout.ms` (default 5000).
 /// Thread-safe after [#init].
 public class GoogleServiceAccountTokenSource implements OAuthTokenSource {
   public static final String TYPE = "google_service_account";
@@ -108,6 +109,7 @@ public class GoogleServiceAccountTokenSource implements OAuthTokenSource {
     String tokenUrl = config.getProperty("token.url");
     _tokenUrl = tokenUrl != null && !tokenUrl.trim().isEmpty() ? tokenUrl.trim()
         : key.get("token_uri") instanceof String ? (String) key.get("token_uri") : DEFAULT_TOKEN_URL;
+    ProviderHttp.requireHttps("Token source " + _name, "token.url", _tokenUrl, ProviderHttp.allowInsecure(config));
   }
 
   @Override

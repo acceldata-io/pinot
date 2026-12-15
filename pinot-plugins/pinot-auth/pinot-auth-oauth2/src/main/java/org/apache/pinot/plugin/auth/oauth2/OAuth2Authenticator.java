@@ -76,6 +76,9 @@ import org.apache.pinot.spi.plugin.PluginManager;
 ///   never inside a plugins directory, whose jars Pinot puts on its own classpath)
 /// - `handler.<name>.type`: `jwt` (default, see [JwtTokenHandler]), `google` (see [GoogleHandlerPreset]),
 ///   `introspection` (see [IntrospectionTokenHandler]), `http` (see [HttpTokenHandler]) or `java`
+/// - `handler.<name>.allow.insecure` (default false): identity provider URLs of built-in handlers (key sets, discovery,
+///   introspection, http calls) must be https; `true` also allows plain http, logged as a warning at start, for a test
+///   identity provider only
 /// - for `java`: `handler.<name>.class` (required), `handler.<name>.jar.dir` (default `<handlers.dir>/<name>`),
 ///   `handler.<name>.issuer` and / or `handler.<name>.token.pattern`; every other `handler.<name>.*` setting is passed
 ///   to the handler. `handler.<name>.allow.classpath=true` loads the class from Pinot's own classpath instead (only for

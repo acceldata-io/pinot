@@ -66,7 +66,10 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 ///
 /// Settings (`pinot.auth.oauth2.handler.<name>.*`):
 /// - `issuer` (required): expected `iss`; also used for discovery
-/// - `jwks.url`: key set URL; when unset, taken from `<issuer>/.well-known/openid-configuration`
+/// - `jwks.url`: key set URL; when unset, taken from `<issuer>/.well-known/openid-configuration`. Both must be https
+///   (and so must the discovered `jwks_uri`)
+/// - `allow.insecure` (default false): also allow plain http key set and discovery URLs, logged as a warning at start;
+///   for a test identity provider only
 /// - `audiences` (required unless `require.audience=false`): comma-separated; the token's `aud` must contain one
 ///   of them
 /// - `require.audience` (default true): set false only for a provider whose tokens carry no `aud` at all
@@ -227,12 +230,17 @@ public class JwtTokenHandler implements OAuthTokenHandler {
 
   private URL jwksUrl(PinotConfiguration config, DefaultResourceRetriever retriever) {
     String configured = config.getProperty("jwks.url");
+    String owner = "Handler " + _name;
+    boolean allowInsecure = ProviderHttp.allowInsecure(config);
     try {
       if (configured != null && !configured.trim().isEmpty()) {
+        ProviderHttp.requireHttps(owner, "jwks.url", configured.trim(), allowInsecure);
         return new URL(configured.trim());
       }
       String base = _issuer.endsWith("/") ? _issuer.substring(0, _issuer.length() - 1) : _issuer;
-      Resource discovery = retriever.retrieveResource(new URL(base + "/.well-known/openid-configuration"));
+      String discoveryUrl = base + "/.well-known/openid-configuration";
+      ProviderHttp.requireHttps(owner, "issuer (OpenID Connect discovery)", discoveryUrl, allowInsecure);
+      Resource discovery = retriever.retrieveResource(new URL(discoveryUrl));
       Map<String, Object> document = JSONObjectUtils.parse(discovery.getContent());
       String discoveredIssuer = JSONObjectUtils.getString(document, "issuer");
       if (!_issuer.equals(discoveredIssuer)) {
@@ -243,8 +251,9 @@ public class JwtTokenHandler implements OAuthTokenHandler {
       if (jwksUri == null) {
         throw new IllegalStateException("Handler " + _name + ": discovery document has no jwks_uri");
       }
+      ProviderHttp.requireHttps(owner, "jwks_uri of the discovery document", jwksUri, allowInsecure);
       return new URL(jwksUri);
-    } catch (IllegalStateException e) {
+    } catch (IllegalStateException | IllegalArgumentException e) {
       throw e;
     } catch (Exception e) {
       throw new IllegalStateException("Handler " + _name + ": cannot load the OpenID Connect discovery document of '"

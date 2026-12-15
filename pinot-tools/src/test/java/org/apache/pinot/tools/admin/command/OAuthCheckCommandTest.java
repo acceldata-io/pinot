@@ -130,6 +130,8 @@ public class OAuthCheckCommandTest {
         "pinot.auth.oauth2.handler.introspect.client.id=pinot",
         "pinot.auth.oauth2.handler.introspect.client.secret.alias=introspect.client",
         "pinot.auth.oauth2.handler.introspect.token.pattern=opaque-.*",
+        // The mock providers are plain http
+        "pinot.auth.oauth2.handler.introspect.allow.insecure=true",
         "pinot.auth.oauth2.handler.idm.type=http",
         "pinot.auth.oauth2.handler.idm.request.url=" + _base + "/validate",
         "pinot.auth.oauth2.handler.idm.request.header.auth=Authorization: Bearer ${token}",
@@ -137,6 +139,7 @@ public class OAuthCheckCommandTest {
         "pinot.auth.oauth2.handler.idm.success.condition=$.valid == true",
         "pinot.auth.oauth2.handler.idm.map.user=$.data.userId",
         "pinot.auth.oauth2.handler.idm.token.pattern=http-.*",
+        "pinot.auth.oauth2.handler.idm.allow.insecure=true",
         "pinot.auth.oauth2.handler.custom.type=java",
         "pinot.auth.oauth2.handler.custom.class=" + PrefixHandler.class.getName(),
         "pinot.auth.oauth2.handler.custom.allow.classpath=true",

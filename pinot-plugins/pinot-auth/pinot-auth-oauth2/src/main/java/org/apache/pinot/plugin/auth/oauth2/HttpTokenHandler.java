@@ -75,6 +75,8 @@ import org.slf4j.LoggerFactory;
 ///   (credential store, resolved at start)
 /// - mutual TLS: `tls.keystore.path` + `tls.keystore.password.alias`, `tls.truststore.path` +
 ///   `tls.truststore.password.alias`, `tls.store.type` (default PKCS12)
+/// - `request.url` and `enrich.url` must be https, unless `allow.insecure=true` (default false; plain http for a test
+///   identity provider only, logged as a warning at start)
 ///
 /// The answer:
 /// - `success.status` (default `200`): status codes of an answer that may accept the token; `reject.status`
@@ -161,6 +163,7 @@ final class HttpTokenHandler implements OAuthTokenHandler {
       if (url == null || url.trim().isEmpty()) {
         throw new IllegalArgumentException("Handler " + handler + ": " + prefix + ".url is required");
       }
+      ProviderHttp.requireHttps("Handler " + handler, prefix + ".url", url.trim(), ProviderHttp.allowInsecure(config));
       _url = new RequestTemplate(url.trim(), RequestTemplate.Encoding.URL, allowed, "Handler " + handler);
       _method = config.getProperty(prefix + ".method", "GET").trim().toUpperCase(Locale.ROOT);
       if (!_method.equals("GET") && !_method.equals("POST")) {

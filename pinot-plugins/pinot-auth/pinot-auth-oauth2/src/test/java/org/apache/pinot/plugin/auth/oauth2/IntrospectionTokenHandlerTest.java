@@ -127,6 +127,8 @@ public class IntrospectionTokenHandlerTest {
     settings.put("client.id", "pinot");
     settings.put("client.secret.alias", "pinot.introspection.secret");
     settings.put("http.timeout.ms", "500");
+    // The mock provider is plain http
+    settings.put("allow.insecure", "true");
     return settings;
   }
 
@@ -273,6 +275,7 @@ public class IntrospectionTokenHandlerTest {
     props.put("handler.kc.issuer", _base + "/realms/test");
     props.put("handler.kc.client.id", "pinot");
     props.put("handler.kc.client.secret.alias", "pinot.introspection.secret");
+    props.put("handler.kc.allow.insecure", "true");
     OAuth2Authenticator authenticator = new OAuth2Authenticator();
     authenticator.init(new PinotConfiguration(props), SECRETS);
     try {

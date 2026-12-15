@@ -25,7 +25,8 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 
 /// `type=google`: Google ID tokens (for example from Google Sign-In or a service account) through the jwt handler with
 /// Google's fixed settings. Settings: `client.ids` (required, comma-separated OAuth client ids = accepted audiences),
-/// `hosted.domain` (optional Google Workspace domain, checked against `hd`), `user.claim` (default `email`). Google
+/// `hosted.domain` (optional Google Workspace domain, checked against `hd`), `user.claim` (default `email`), `jwks.url`
+/// (default Google's; must be https unless `allow.insecure=true`, for tests only). Google
 /// access tokens (`ya29.`) are opaque and need Google's token-info endpoint, not this preset. Like every `jwt` handler,
 /// accepted tokens are cached for `cache.ttl.seconds` (default 60, never beyond the token's expiry; `0` turns it off).
 final class GoogleHandlerPreset {
@@ -53,6 +54,7 @@ final class GoogleHandlerPreset {
     jwt.put("required.claims", "email_verified=true"
         + (domain == null || domain.trim().isEmpty() ? "" : ",hd=" + domain.trim()));
     jwt.put("clock.skew.seconds", google.getProperty("clock.skew.seconds", "60"));
+    jwt.put(ProviderHttp.ALLOW_INSECURE, google.getProperty(ProviderHttp.ALLOW_INSECURE, "false"));
     return new PinotConfiguration(jwt);
   }
 }
