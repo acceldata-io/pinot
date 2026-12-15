@@ -49,8 +49,11 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 ///   group names.
 /// - `required.scopes`: comma list of scopes every token must carry; `scopes.as.groups=true` adds `scope:<scope>`
 ///   groups, so rules can grant by scope.
-/// - Service accounts (Pinot's own clients, always authorized): `service.users` (mapped user names) or
-///   `service.claim` + `service.claim.values` (e.g. `azp` = the client ids Pinot's components use).
+/// - Service accounts (Pinot's own clients, always authorized): `service.users` (user names exactly as the provider
+///   sends them, before `user.rules`) or `service.claim` + `service.claim.values` (e.g. `azp` = the client ids Pinot's
+///   components use). `service.users` is matched against the provider's name and not the mapped one, because a rule
+///   can map several provider names to one Pinot name (e.g. by dropping a domain or the case), and an ordinary account
+///   whose name maps to a service account's name must not become a service account.
 ///
 /// Immutable and thread-safe.
 final class IdentityMapper {
@@ -167,7 +170,8 @@ final class IdentityMapper {
         groups.add("scope:" + scope);
       }
     }
-    boolean serviceAccount = _serviceUsers.contains(user) || isServiceClaim(identity.getAttributes());
+    // The provider's own name, not the mapped one: a lossy rule must not turn another account into a service account
+    boolean serviceAccount = _serviceUsers.contains(identity.getUser()) || isServiceClaim(identity.getAttributes());
     Map<String, Object> claims = new LinkedHashMap<>(identity.getAttributes());
     claims.put("handler", _handler);
     if (!user.equals(identity.getUser())) {

@@ -106,6 +106,25 @@ public class IdentityMapperTest {
         .isServiceAccount());
   }
 
+  /// service.users names the provider's identity: a user rule that maps another account onto a service account's name
+  /// (here by dropping the domain and the case) does not make it a service account.
+  @Test
+  public void testServiceUsersMatchTheProviderIdentity() {
+    IdentityMapper mapper = mapper("user.rules", "^([^@]+)@gmail\\.com$/$1/L", "service.users", "pinot-svc");
+    PinotPrincipal lookalike = mapper.map(identity("Pinot-Svc@gmail.com", Set.of(), Set.of(), Map.of()));
+    assertEquals(lookalike.getUser(), "pinot-svc");
+    assertFalse(lookalike.isServiceAccount());
+    PinotPrincipal service = mapper.map(identity("pinot-svc", Set.of(), Set.of(), Map.of()));
+    assertEquals(service.getUser(), "pinot-svc");
+    assertTrue(service.isServiceAccount());
+    // A service account whose provider name is changed by a rule is named as the provider sends it
+    IdentityMapper byProviderName = mapper("user.rules", "^([^@]+)@clients\\.example\\.com$/$1/",
+        "service.users", "ingest@clients.example.com");
+    PinotPrincipal ingest = byProviderName.map(identity("ingest@clients.example.com", Set.of(), Set.of(), Map.of()));
+    assertEquals(ingest.getUser(), "ingest");
+    assertTrue(ingest.isServiceAccount());
+  }
+
   @Test
   public void testConfigurationErrors() {
     expectThrows(IllegalArgumentException.class, () -> mapper("user.rules", "no-slashes"));

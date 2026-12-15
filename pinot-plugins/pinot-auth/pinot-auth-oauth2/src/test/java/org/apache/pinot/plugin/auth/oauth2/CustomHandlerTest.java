@@ -301,7 +301,8 @@ public class CustomHandlerTest {
   public void testIdentityMappingAppliesToEveryHandler() {
     Map<String, Object> props = java("custom", "accept");
     props.put("handler.custom.user.rules", "^(.*)$/$1@corp/U");
-    props.put("handler.custom.service.users", "ALICE@CORP");
+    // service.users names the provider's identity, before user.rules
+    props.put("handler.custom.service.users", "alice");
     OAuth2Authenticator authenticator = authenticator("custom", props);
     PinotPrincipal principal = auth(authenticator, "ok-alice");
     assertEquals(principal.getUser(), "ALICE@CORP");
