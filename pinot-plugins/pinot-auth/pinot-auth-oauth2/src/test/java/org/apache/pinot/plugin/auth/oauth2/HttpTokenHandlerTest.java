@@ -143,6 +143,8 @@ public class HttpTokenHandlerTest {
     settings.put("map.groups.transform", "strip-prefix:grp-");
     settings.put("map.expiresAt", "$.expiresAt");
     settings.put("map.attribute.tenant", "$.data.tid");
+    settings.put("audiences", "pinot");
+    settings.put("map.audience", "$.data.aud");
     settings.put("http.timeout.ms", "500");
     // The mock provider is plain http
     settings.put("allow.insecure", "true");
@@ -176,7 +178,8 @@ public class HttpTokenHandlerTest {
   }
 
   private static String valid(long expiresAt) {
-    return "{\"valid\":true,\"data\":{\"userId\":\"Alice@Example.com\",\"groups\":\"grp-fin, grp-ops\",\"tid\":\"t1\"},"
+    return "{\"valid\":true,\"data\":{\"userId\":\"Alice@Example.com\",\"groups\":\"grp-fin, grp-ops\",\"tid\":\"t1\","
+        + "\"aud\":[\"pinot\",\"account\"]},"
         + "\"expiresAt\":" + expiresAt + "}";
   }
 
@@ -228,8 +231,38 @@ public class HttpTokenHandlerTest {
     assertRejected(handler, "t2", "success.condition");
     answer("/v1/token/validate", 200, valid(NOW - 10));
     assertRejected(handler, "t3", "expired");
-    answer("/v1/token/validate", 200, "{\"valid\":true}");
+    answer("/v1/token/validate", 200, "{\"valid\":true,\"data\":{\"aud\":\"pinot\"}}");
     assertRejected(handler, "t4", "no user");
+  }
+
+  /// The token's audience is checked by default, as for jwt tokens: audiences and map.audience are required unless
+  /// require.audience=false.
+  @Test
+  public void testAudienceRequiredByDefault() {
+    HttpTokenHandler handler = handler(settings());
+    answer("/v1/token/validate", 200, valid(NOW + 600));
+    assertEquals(handler.validate("listed").getUser(), "alice");
+    answer("/v1/token/validate", 200, valid(NOW + 600).replace("[\"pinot\",\"account\"]", "\"pinot\""));
+    assertEquals(handler.validate("single").getUser(), "alice");
+    // A token of the same provider for another application, or without an audience, is refused
+    answer("/v1/token/validate", 200, valid(NOW + 600).replace("[\"pinot\",\"account\"]", "[\"billing\"]"));
+    assertRejected(handler, "other-app", "not meant for Pinot (audience)");
+    answer("/v1/token/validate", 200, valid(NOW + 600).replace(",\"aud\":[\"pinot\",\"account\"]", ""));
+    assertRejected(handler, "no-aud", "not meant for Pinot (audience)");
+
+    // Without audiences (or without map.audience) the handler does not start, unless require.audience=false
+    Map<String, Object> missing = settings();
+    missing.remove("audiences");
+    IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> handler(missing));
+    assertTrue(e.getMessage().contains("'audiences'") && e.getMessage().contains("require.audience=false"),
+        e.getMessage());
+    Map<String, Object> noPath = settings();
+    noPath.remove("map.audience");
+    e = expectThrows(IllegalArgumentException.class, () -> handler(noPath));
+    assertTrue(e.getMessage().contains("map.audience"), e.getMessage());
+    missing.remove("map.audience");
+    missing.put("require.audience", "false");
+    assertEquals(handler(missing).validate("no-aud-allowed").getUser(), "alice");
   }
 
   @Test

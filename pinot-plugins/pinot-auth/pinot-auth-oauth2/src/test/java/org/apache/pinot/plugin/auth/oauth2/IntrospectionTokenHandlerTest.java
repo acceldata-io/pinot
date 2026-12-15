@@ -126,6 +126,7 @@ public class IntrospectionTokenHandlerTest {
     settings.put("introspection.url", _base + "/introspect");
     settings.put("client.id", "pinot");
     settings.put("client.secret.alias", "pinot.introspection.secret");
+    settings.put("audiences", "pinot");
     settings.put("http.timeout.ms", "500");
     // The mock provider is plain http
     settings.put("allow.insecure", "true");
@@ -183,7 +184,7 @@ public class IntrospectionTokenHandlerTest {
 
   @Test
   public void testPostClientAuthAndSubFallback() {
-    _body.set("{\"active\":true,\"sub\":\"svc-ingest\",\"exp\":" + (NOW + 600) + "}");
+    _body.set("{\"active\":true,\"sub\":\"svc-ingest\",\"aud\":\"pinot\",\"exp\":" + (NOW + 600) + "}");
     Map<String, Object> settings = settings();
     settings.put("client.auth", "post");
     assertEquals(handler(settings, at(NOW)).validate("t").getUser(), "svc-ingest");
@@ -198,13 +199,38 @@ public class IntrospectionTokenHandlerTest {
     assertRejected(handler, "a", "not active");
     _body.set(active("alice", NOW - 1));
     assertRejected(handler, "b", "expired");
-    _body.set("{\"active\":true,\"exp\":" + (NOW + 60) + "}");
+    _body.set("{\"active\":true,\"aud\":\"pinot\",\"exp\":" + (NOW + 60) + "}");
     assertRejected(handler, "c", "no 'username' or 'sub'");
 
     Map<String, Object> withAudience = settings();
     withAudience.put("audiences", "other-api");
     _body.set(active("alice", NOW + 600));
     assertRejected(handler(withAudience, at(NOW)), "d", "aud");
+  }
+
+  /// The answer's aud is checked by default, as for jwt tokens: audiences are required unless require.audience=false.
+  @Test
+  public void testAudienceRequiredByDefault() {
+    IntrospectionTokenHandler handler = handler(settings(), at(NOW));
+    // aud as a list or a single string
+    _body.set(active("alice", NOW + 600));
+    assertEquals(handler.validate("listed").getUser(), "alice");
+    _body.set("{\"active\":true,\"username\":\"bob\",\"aud\":\"pinot\",\"exp\":" + (NOW + 600) + "}");
+    assertEquals(handler.validate("single").getUser(), "bob");
+    // A token of the same provider for another application, or without aud, is refused
+    _body.set("{\"active\":true,\"username\":\"bob\",\"aud\":[\"billing\"],\"exp\":" + (NOW + 600) + "}");
+    assertRejected(handler, "other-app", "not meant for Pinot (aud)");
+    _body.set("{\"active\":true,\"username\":\"bob\",\"exp\":" + (NOW + 600) + "}");
+    assertRejected(handler, "no-aud", "not meant for Pinot (aud)");
+
+    // Without audiences the handler does not start, unless require.audience=false
+    Map<String, Object> missing = settings();
+    missing.remove("audiences");
+    IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> handler(missing, at(NOW)));
+    assertTrue(e.getMessage().contains("'audiences'") && e.getMessage().contains("require.audience=false"),
+        e.getMessage());
+    missing.put("require.audience", "false");
+    assertEquals(handler(missing, at(NOW)).validate("no-aud-allowed").getUser(), "bob");
   }
 
   @Test
@@ -275,6 +301,7 @@ public class IntrospectionTokenHandlerTest {
     props.put("handler.kc.issuer", _base + "/realms/test");
     props.put("handler.kc.client.id", "pinot");
     props.put("handler.kc.client.secret.alias", "pinot.introspection.secret");
+    props.put("handler.kc.audiences", "pinot");
     props.put("handler.kc.allow.insecure", "true");
     OAuth2Authenticator authenticator = new OAuth2Authenticator();
     authenticator.init(new PinotConfiguration(props), SECRETS);

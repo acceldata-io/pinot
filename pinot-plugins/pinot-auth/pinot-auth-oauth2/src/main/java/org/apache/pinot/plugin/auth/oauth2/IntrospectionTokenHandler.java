@@ -58,7 +58,11 @@ import org.slf4j.LoggerFactory;
 /// - `issuer`: also routes JWT access tokens of this issuer here and, when the answer carries `iss`, must match it
 /// - `client.id` (required), `client.secret.alias` (required, credential-store alias), `client.auth` = `basic`
 ///   (default, HTTP Basic) or `post` (`client_id` / `client_secret` form fields)
-/// - `token.type.hint` (default `access_token`), `audiences` (optional comma list; the answer's `aud` must contain one)
+/// - `audiences` (required unless `require.audience=false`): comma-separated; the answer's `aud` (a string or a list)
+///   must contain one of them, so a token issued for another application of the same provider is refused
+/// - `require.audience` (default true, as for the jwt handler): set false only for a provider whose answers carry no
+///   `aud` at all; nothing is then checked and a warning is logged at start. Configured `audiences` are always checked
+/// - `token.type.hint` (default `access_token`)
 /// - `user.claim` (default `username`, falling back to `sub`), `groups.claim` (default `groups`)
 /// - `http.timeout.ms` (default 5000), `http.size.limit.bytes` (default 65536)
 ///
@@ -103,6 +107,14 @@ final class IntrospectionTokenHandler implements OAuthTokenHandler {
     _basicClientAuth = clientAuth.equals("basic");
     _tokenTypeHint = config.getProperty("token.type.hint", "access_token").trim();
     _audiences = JwtTokenHandler.csv(config.getProperty("audiences", ""));
+    if (_audiences.isEmpty()) {
+      if (config.getProperty("require.audience", true)) {
+        throw new IllegalArgumentException("Handler " + _name + ": missing required introspection handler setting "
+            + "'audiences' (or set require.audience=false for a provider whose answers carry no aud)");
+      }
+      LOGGER.warn("Handler {}: require.audience=false and no audiences: the introspection answer's aud is not "
+          + "checked, so tokens the provider issued for any application are accepted", _name);
+    }
     _userClaim = config.getProperty("user.claim", "username").trim();
     _groupsClaim = config.getProperty("groups.claim", "groups").trim();
     _cache = new TokenResultCache(config);
