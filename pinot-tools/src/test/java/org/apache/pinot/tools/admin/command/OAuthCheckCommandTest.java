@@ -86,13 +86,15 @@ public class OAuthCheckCommandTest {
     _base = "http://127.0.0.1:" + _server.getAddress().getPort();
     _server.createContext("/introspect", exchange -> {
       String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-      reply(exchange, body.contains("token=opaque-good") ? "{\"active\":true,\"username\":\"bob\",\"exp\":"
-          + (Instant.now().getEpochSecond() + 300) + "}" : "{\"active\":false}");
+      reply(exchange, body.contains("token=opaque-good")
+          ? "{\"active\":true,\"username\":\"bob\",\"aud\":\"pinot\",\"exp\":" + (Instant.now().getEpochSecond() + 300)
+          + "}"
+          : "{\"active\":false}");
     });
     _server.createContext("/validate", exchange -> {
       boolean ok = API_KEY.equals(exchange.getRequestHeaders().getFirst("X-Api-Key"))
           && "Bearer http-good".equals(exchange.getRequestHeaders().getFirst("Authorization"));
-      reply(exchange, ok ? "{\"valid\":true,\"data\":{\"userId\":\"carol\"}}" : "{\"valid\":false}");
+      reply(exchange, ok ? "{\"valid\":true,\"data\":{\"userId\":\"carol\",\"aud\":\"pinot\"}}" : "{\"valid\":false}");
     });
     _server.start();
   }
@@ -130,6 +132,7 @@ public class OAuthCheckCommandTest {
         "pinot.auth.oauth2.handler.introspect.client.id=pinot",
         "pinot.auth.oauth2.handler.introspect.client.secret.alias=introspect.client",
         "pinot.auth.oauth2.handler.introspect.token.pattern=opaque-.*",
+        "pinot.auth.oauth2.handler.introspect.audiences=pinot",
         // The mock providers are plain http
         "pinot.auth.oauth2.handler.introspect.allow.insecure=true",
         "pinot.auth.oauth2.handler.idm.type=http",
@@ -138,6 +141,8 @@ public class OAuthCheckCommandTest {
         "pinot.auth.oauth2.handler.idm.request.header.key=X-Api-Key: ${secret:idm.api.key}",
         "pinot.auth.oauth2.handler.idm.success.condition=$.valid == true",
         "pinot.auth.oauth2.handler.idm.map.user=$.data.userId",
+        "pinot.auth.oauth2.handler.idm.audiences=pinot",
+        "pinot.auth.oauth2.handler.idm.map.audience=$.data.aud",
         "pinot.auth.oauth2.handler.idm.token.pattern=http-.*",
         "pinot.auth.oauth2.handler.idm.allow.insecure=true",
         "pinot.auth.oauth2.handler.custom.type=java",

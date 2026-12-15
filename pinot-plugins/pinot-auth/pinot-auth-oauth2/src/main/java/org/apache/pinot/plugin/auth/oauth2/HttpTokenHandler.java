@@ -36,6 +36,7 @@ import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -87,6 +88,12 @@ import org.slf4j.LoggerFactory;
 /// - `map.user` (JsonPath, required), `map.groups`, `map.scopes` (arrays, or strings split by `map.groups.split` /
 ///   `map.scopes.split`, default commas and spaces), `map.expiresAt` with `map.expiresAt.format` `epochSeconds`
 ///   (default), `epochMillis`, `iso8601` or `ttlSeconds`, `map.attribute.<name>`
+/// - `audiences` (required unless `require.audience=false`) with `map.audience` (JsonPath of the token's audience in
+///   the answer, a string or an array): the audience must contain one of the comma-separated `audiences`, so a token
+///   issued for another application of the same provider is refused
+/// - `require.audience` (default true, as for the jwt handler): set false only for a provider whose answers carry no
+///   audience at all; nothing is then checked and a warning is logged at start. Configured `audiences` are always
+///   checked
 /// - `map.user.transform` / `map.groups.transform`: steps separated by `;`: `lower`, `upper`, `strip-prefix:<p>`,
 ///   `strip-suffix:<s>`, `replace:<regex>=><replacement>`
 /// - optional enrich call `enrich.url` / `.method` / `.header.<id>` / `.body` / `.content.type` with the extra
@@ -107,6 +114,7 @@ final class HttpTokenHandler implements OAuthTokenHandler {
       Configuration.defaultConfiguration().addOptions(Option.SUPPRESS_EXCEPTIONS);
   private static final Set<String> MAIN_PLACEHOLDERS =
       RequestTemplate.names("token", "client.id", "now.epochSeconds", "now.epochMillis");
+  private static final Pattern AUDIENCE_SPLIT = Pattern.compile("[,\\s]+");
   private static final Set<String> ENRICH_PLACEHOLDERS =
       RequestTemplate.names("token", "client.id", "now.epochSeconds", "now.epochMillis", "user");
 
@@ -133,6 +141,9 @@ final class HttpTokenHandler implements OAuthTokenHandler {
   private List<Transform> _groupsTransforms;
   @Nullable
   private JsonPath _scopesPath;
+  private Set<String> _audiences;
+  @Nullable
+  private JsonPath _audiencePath;
   private Pattern _scopesSplit;
   @Nullable
   private JsonPath _expiresPath;
@@ -347,6 +358,19 @@ final class HttpTokenHandler implements OAuthTokenHandler {
     _groupsTransforms = Transform.parse(config.getProperty("map.groups.transform"));
     _scopesPath = compile(config.getProperty("map.scopes"));
     _scopesSplit = Pattern.compile(config.getProperty("map.scopes.split", "[,\\s]+"));
+    _audiences = JwtTokenHandler.csv(config.getProperty("audiences", ""));
+    _audiencePath = compile(config.getProperty("map.audience"));
+    if (_audiences.isEmpty()) {
+      if (config.getProperty("require.audience", true)) {
+        throw new IllegalArgumentException("Handler " + _name + ": missing required http handler setting 'audiences' "
+            + "with map.audience (or set require.audience=false for a provider whose answers carry no audience)");
+      }
+      LOGGER.warn("Handler {}: require.audience=false and no audiences: the token's audience is not checked, so "
+          + "tokens the provider issued for any application are accepted", _name);
+    } else if (_audiencePath == null) {
+      throw new IllegalArgumentException("Handler " + _name + ": audiences needs map.audience (where the provider's "
+          + "answer names the token's audience)");
+    }
     _expiresPath = compile(config.getProperty("map.expiresAt"));
     _expiresFormat = config.getProperty("map.expiresAt.format", "epochSeconds").trim();
     if (!Set.of("epochSeconds", "epochMillis", "iso8601", "ttlSeconds").contains(_expiresFormat)) {
@@ -404,6 +428,10 @@ final class HttpTokenHandler implements OAuthTokenHandler {
     if (_condition != null && !_condition.test(document)) {
       _cache.putRejected(key, nowMs);
       throw reject("the identity provider's answer does not meet success.condition");
+    }
+    if (!_audiences.isEmpty()
+        && Collections.disjoint(_audiences, strings(document.read(_audiencePath), AUDIENCE_SPLIT))) {
+      throw reject("not meant for Pinot (audience)");
     }
     Object rawUser = document.read(_userPath);
     if (!(rawUser instanceof String || rawUser instanceof Number) || String.valueOf(rawUser).trim().isEmpty()) {

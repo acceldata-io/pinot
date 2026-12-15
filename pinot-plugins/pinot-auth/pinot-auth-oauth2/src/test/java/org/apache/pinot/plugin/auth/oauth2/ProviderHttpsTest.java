@@ -179,6 +179,8 @@ public class ProviderHttpsTest {
     config.put("request.url", "https://idm.example.com/v1/token/validate");
     config.put("request.header.auth", "Authorization: Bearer ${token}");
     config.put("map.user", "$.user");
+    config.put("audiences", "pinot");
+    config.put("map.audience", "$.aud");
     return config;
   }
 
