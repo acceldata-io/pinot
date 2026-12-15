@@ -58,9 +58,15 @@ import org.apache.pinot.spi.plugin.PluginManager;
 /// - tokens larger than `max.token.bytes` (default 16384) are rejected;
 /// - a JWT goes only to the handler whose `issuer` equals its (not yet verified) `iss`, whatever the handler type; an
 ///   issuer no handler claims is rejected;
-/// - any other token (opaque, or a JWT without `iss`) goes to the handlers that claim no issuer: those whose
-///   `token.pattern` (regex) matches it, or all of them in configured order; the first handler that recognises the
-///   token decides and a rejection is final.
+/// - any other token (opaque, or a JWT without `iss`) goes to the handlers that claim no issuer (or take opaque
+///   tokens): those whose `token.pattern` (regex) matches it, or all of them, in configured order. The first handler
+///   that accepts the token decides; a handler that does not know the token (returns nothing) or rejects it (e.g. its
+///   provider answers "not active") passes it to the next one, and a token every handler rejects is refused with the
+///   first rejection. A failure to check the token (provider unavailable or timing out, handler error) refuses it at
+///   once without trying later handlers, so that the outcome never depends on which provider is down; give each
+///   handler a `token.pattern` to keep one provider's outage from refusing another provider's tokens. Rejections are
+///   cached by each handler for itself only (`negative.cache.seconds`), so one handler's rejection never refuses a
+///   token another handler accepts.
 ///
 /// Every handler runs guarded (see [GuardedHandler]): a failure or a timeout (`timeout.ms`, default 5000) rejects the
 /// token, it never lets it through; accepted results are cached for `cache.ttl.seconds` (default 60 for `jwt`,
@@ -320,14 +326,32 @@ public class OAuth2Authenticator implements PinotAuthenticator {
       }
       return _mappers.get(handler).map(identity);
     }
+    AuthenticationException firstRejection = null;
     for (RoutedHandler routed : _issuerlessHandlers) {
       if (routed._pattern != null && !routed._pattern.matcher(token).matches()) {
         continue;
       }
-      TokenIdentity identity = routed._handler.validate(token);
+      TokenIdentity identity;
+      try {
+        identity = routed._handler.validate(token);
+      } catch (AuthenticationException e) {
+        if (GuardedHandler.isFailure(e)) {
+          // The token could not be checked: refuse it now rather than let the outcome depend on which provider is up
+          throw e;
+        }
+        // Rejected by this handler's provider: the token may belong to another handler's provider
+        if (firstRejection == null) {
+          firstRejection = e;
+        }
+        continue;
+      }
       if (identity != null) {
+        // Accepted: this handler's mapping (required scopes, user rules) decides, a refusal there is final
         return _mappers.get(routed._handler).map(identity);
       }
+    }
+    if (firstRejection != null) {
+      throw firstRejection;
     }
     throw new AuthenticationException("Token not recognised by any configured identity provider", _challenge);
   }
