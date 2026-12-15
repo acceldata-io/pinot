@@ -41,7 +41,9 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 ///
 /// - Admin API: the cluster `ADMIN` permission (access type `manage_cluster_config`). Pinot's own calls use service
 ///   accounts, which are always allowed.
-/// - Data access (segment and valid-doc-id downloads, gRPC queries): `READ` on the table (access type `query`).
+/// - Data access (segment and valid-doc-id downloads, gRPC queries): `READ` on the table (access type `query`). The
+///   server does not apply row filters, so data access is refused to a principal with row filters on the table
+///   (service accounts excepted): it reads that table through the broker, which applies them.
 /// - Query channels between brokers and servers are secured by TLS, not by this access control.
 ///
 /// A missing or rejected credential raises [NotAuthorizedException] (HTTP 401) with the method's challenge.
@@ -85,8 +87,8 @@ public class PinotAuthAccessFactory implements AccessControlFactory {
 
     @Override
     public boolean hasDataAccess(RequesterIdentity requesterIdentity, String tableName) {
-      return _enforcer.isAllowed(authenticate(requesterIdentity),
-          AccessEnforcer.request(TargetType.TABLE, tableName, null, Permission.READ, "query"));
+      return _enforcer.isAllowed(authenticate(requesterIdentity), AccessEnforcer.request(TargetType.TABLE, tableName,
+          AccessEnforcer.SERVER_DATA_ACCESS_ACTION, Permission.READ, "query"));
     }
 
     private PinotPrincipal authenticate(RequesterIdentity requesterIdentity) {

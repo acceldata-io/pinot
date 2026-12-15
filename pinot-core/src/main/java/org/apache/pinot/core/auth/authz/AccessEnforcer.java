@@ -63,6 +63,10 @@ import org.slf4j.LoggerFactory;
 public final class AccessEnforcer implements AutoCloseable {
   /// Action of the security audit event recording the row filters a query of a table is restricted to.
   public static final String ROW_FILTER_ACTION = "RowFilter";
+  /// Action of a data access on a server (segment and valid-doc-id downloads, server gRPC queries). Servers do not
+  /// apply row filters, so it is refused to principals whose queries of the table are row-filtered: their rows can
+  /// only be read through a broker query.
+  public static final String SERVER_DATA_ACCESS_ACTION = "ServerDataAccess";
   private static final Logger LOGGER = LoggerFactory.getLogger(AccessEnforcer.class);
 
   private final PinotAuthenticator _authenticator;
@@ -231,11 +235,12 @@ public final class AccessEnforcer implements AutoCloseable {
     return false;
   }
 
-  /// Whether the request hands out a table's rows without a query, so that row filters cannot be applied: a segment
-  /// download.
+  /// Whether the request hands out a table's rows without the broker, so that row filters cannot be applied: a
+  /// segment download from the controller, or any data access on a server ([#SERVER_DATA_ACCESS_ACTION]).
   private static boolean exposesRows(AccessRequest request) {
     return request.getResourceType() == ResourceType.TABLE
-        && Actions.Table.DOWNLOAD_SEGMENT.equals(request.getAction());
+        && (Actions.Table.DOWNLOAD_SEGMENT.equals(request.getAction())
+        || SERVER_DATA_ACCESS_ACTION.equals(request.getAction()));
   }
 
   /// A principal whose queries of a table are restricted by row filters must not get the table's rows another way,
@@ -251,7 +256,7 @@ public final class AccessEnforcer implements AutoCloseable {
       return AuthorizationDecision.deny("row filters could not be read");
     }
     return AuthorizationDecision.deny("row filters apply to " + request.describeResource()
-        + ", which " + request.getAction() + " would bypass");
+        + ", which " + request.getAction() + " would bypass; its data can only be read through the broker");
   }
 
   /// A service account by its credential (e.g. a Basic principal marked as such) or by `pinot.authz.service.accounts`.
