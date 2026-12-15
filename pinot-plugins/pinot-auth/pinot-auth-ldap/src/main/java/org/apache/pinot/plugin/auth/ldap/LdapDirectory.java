@@ -21,11 +21,13 @@ package org.apache.pinot.plugin.auth.ldap;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Hashtable;
 import java.util.LinkedHashSet;
@@ -46,6 +48,8 @@ import javax.naming.directory.Attribute;
 import javax.naming.directory.Attributes;
 import javax.naming.directory.SearchControls;
 import javax.naming.directory.SearchResult;
+import javax.naming.ldap.ExtendedRequest;
+import javax.naming.ldap.ExtendedResponse;
 import javax.naming.ldap.InitialLdapContext;
 import javax.naming.ldap.LdapContext;
 import javax.naming.ldap.LdapName;
@@ -80,6 +84,11 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 ///   name `{0}@corp.example.com`; the entry is then read with the user's own connection: with a DN pattern by the bound
 ///   DN (an entry can read itself, also where users may read nothing else; `user.search.base` is not used), with a
 ///   principal-name pattern, which is not a DN, by search (`user.search.base`, required, + `user.search.filter`).
+///   The entry found must then be the account the password was checked for, or the sign-in is refused: its
+///   `userPrincipalName` equals the bind name, or the server's "Who am I?" answer (RFC 4532, supported by Active
+///   Directory and OpenLDAP) names it, by DN or as `<DOMAIN>\<sAMAccountName>`. Otherwise a principal name owned by
+///   one account (`bob@corp.example.com` as the `userPrincipalName` of the account `alice`) could sign in as the
+///   entry the filter finds for `bob`.
 ///
 /// User name and groups (looked up with the bind account's connection in search mode, the user's own in direct mode):
 /// - `user.name.attribute` (default `uid`; `sAMAccountName` for Active Directory): the Pinot user name, lower-cased
@@ -104,6 +113,8 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 /// Thread-safe after construction.
 final class LdapDirectory {
   static final String CONTEXT_FACTORY = "com.sun.jndi.ldap.LdapCtxFactory";
+  static final String USER_PRINCIPAL_NAME = "userPrincipalName";
+  static final String ACCOUNT_NAME = "sAMAccountName";
 
   enum BindMode {
     SEARCH, DIRECT
@@ -171,6 +182,8 @@ final class LdapDirectory {
   @Nullable
   private final String _userDnPattern;
   private final String[] _returnedAttributes;
+  /// Attributes read by a direct bind with a principal name: also those that confirm the bound account
+  private final String[] _principalNameAttributes;
   private final boolean _followReferrals;
   private final String _userNameAttribute;
   private final boolean _userNameLowercase;
@@ -211,6 +224,9 @@ final class LdapDirectory {
     }
     _returnedAttributes = _groupMode == GroupMode.MEMBEROF ? new String[]{_userNameAttribute, _memberOfAttribute}
         : new String[]{_userNameAttribute};
+    _principalNameAttributes = Arrays.copyOf(_returnedAttributes, _returnedAttributes.length + 2);
+    _principalNameAttributes[_returnedAttributes.length] = USER_PRINCIPAL_NAME;
+    _principalNameAttributes[_returnedAttributes.length + 1] = ACCOUNT_NAME;
     _urls = new ArrayList<>();
     for (String url : config.getProperty("urls", "").split(",")) {
       if (!url.trim().isEmpty()) {
@@ -306,7 +322,7 @@ final class LdapDirectory {
     if (_bindMode == BindMode.SEARCH) {
       LdapContext service = open(_bindDn, secret(_bindPasswordAlias), true);
       try {
-        Entry entry = findUser(service, login);
+        Entry entry = findUser(service, login, _returnedAttributes);
         close(open(entry._dn, password, false));
         return user(service, entry, login);
       } finally {
@@ -320,8 +336,11 @@ final class LdapDirectory {
     try {
       Entry entry;
       if (!_userDnPattern.contains("=")) {
-        // A principal name is not a DN: the entry is found by search
-        entry = findUser(context, login);
+        // A principal name is not a DN: the entry is found by search, and must be the account the password was
+        // checked for. Nothing else ties the two: on Active Directory, 'bob@corp' binds as the account whose
+        // userPrincipalName is bob@corp, which need not be the entry the filter finds for 'bob'
+        entry = findUser(context, login, _principalNameAttributes);
+        confirmBoundAccount(context, bindName, entry);
       } else {
         // The bind proved the entry's DN: read it directly. A search of user.search.base would need the user to read
         // the base, which many directories do not allow (users may only read their own entry)
@@ -434,12 +453,12 @@ final class LdapDirectory {
     return results;
   }
 
-  private Entry findUser(LdapContext context, String login)
+  private Entry findUser(LdapContext context, String login, String[] attributes)
       throws InvalidCredentialsException, DirectoryUnavailableException {
     String filter = LdapEscaping.format(_userSearchFilter, LdapEscaping.filterValue(login), null);
     List<SearchResult> found;
     try {
-      found = search(context, _userSearchBase, filter, _userSearchScope, _returnedAttributes, 2);
+      found = search(context, _userSearchBase, filter, _userSearchScope, attributes, 2);
     } catch (javax.naming.SizeLimitExceededException e) {
       throw new InvalidCredentialsException("more than one entry matches the user name");
     } catch (NamingException e) {
@@ -452,6 +471,109 @@ final class LdapDirectory {
       throw new InvalidCredentialsException("more than one entry matches the user name");
     }
     return new Entry(found.get(0).getNameInNamespace(), found.get(0).getAttributes());
+  }
+
+  /// Refuses the sign-in unless the entry found by search is the account the principal name bound as: the entry's
+  /// `userPrincipalName` is the bind name, or the server's "Who am I?" answer (RFC 4532) names the entry, by DN
+  /// (`dn:<DN>`) or by account name (`u:<DOMAIN>\<sAMAccountName>`, as Active Directory answers).
+  private void confirmBoundAccount(LdapContext context, String bindName, Entry entry)
+      throws InvalidCredentialsException, DirectoryUnavailableException {
+    String principalName = attribute(entry, USER_PRINCIPAL_NAME);
+    if (principalName != null && principalName.equalsIgnoreCase(bindName)) {
+      return;
+    }
+    String authzId = whoAmI(context);
+    if (authzId != null) {
+      if (authzId.regionMatches(true, 0, "dn:", 0, 3)) {
+        if (sameDn(authzId.substring(3).trim(), entry._dn)) {
+          return;
+        }
+      } else if (authzId.regionMatches(true, 0, "u:", 0, 2)) {
+        String account = authzId.substring(2).trim();
+        String accountName = account.substring(account.lastIndexOf('\\') + 1);
+        // Only the account name identifies the entry: an answer that repeats the bind name proves nothing
+        String entryAccountName = attribute(entry, ACCOUNT_NAME);
+        if (entryAccountName != null && !accountName.isEmpty() && accountName.equalsIgnoreCase(entryAccountName)) {
+          return;
+        }
+      }
+    }
+    throw new InvalidCredentialsException("the password belongs to " + (authzId != null ? "'" + authzId + "'"
+        : "an account the directory does not name") + ", which is not confirmed to be the entry found for the user "
+        + "name (" + entry._dn + ")");
+  }
+
+  /// The server's answer to "Who am I?" on this connection, or null when it does not support the operation.
+  @Nullable
+  private static String whoAmI(LdapContext context)
+      throws DirectoryUnavailableException {
+    try {
+      return ((WhoAmIResponse) context.extendedOperation(new WhoAmIRequest()))._authzId;
+    } catch (NamingException e) {
+      // A server without the operation answers protocolError, which JNDI reports as a CommunicationException
+      // without an I/O cause; a lost connection has one
+      if (e instanceof ServiceUnavailableException || e.getRootCause() instanceof IOException) {
+        throw unavailable("asking the directory which account signed in", e);
+      }
+      return null;
+    }
+  }
+
+  private static boolean sameDn(String dn, String other) {
+    try {
+      return new LdapName(dn).equals(new LdapName(other));
+    } catch (InvalidNameException e) {
+      return false;
+    }
+  }
+
+  @Nullable
+  private static String attribute(Entry entry, String name)
+      throws DirectoryUnavailableException {
+    try {
+      Attribute attribute = entry._attributes.get(name);
+      return attribute != null && attribute.get() != null ? attribute.get().toString().trim() : null;
+    } catch (NamingException e) {
+      throw unavailable("reading " + name, e);
+    }
+  }
+
+  /// The "Who am I?" extended operation (RFC 4532): which identity the connection is bound as.
+  private static final class WhoAmIRequest implements ExtendedRequest {
+    static final String OID = "1.3.6.1.4.1.4203.1.11.3";
+
+    @Override
+    public String getID() {
+      return OID;
+    }
+
+    @Override
+    public byte[] getEncodedValue() {
+      return null;
+    }
+
+    @Override
+    public ExtendedResponse createExtendedResponse(String id, byte[] berValue, int offset, int length) {
+      return new WhoAmIResponse(berValue == null ? "" : new String(berValue, offset, length, StandardCharsets.UTF_8));
+    }
+  }
+
+  private static final class WhoAmIResponse implements ExtendedResponse {
+    final String _authzId;
+
+    WhoAmIResponse(String authzId) {
+      _authzId = authzId;
+    }
+
+    @Override
+    public String getID() {
+      return WhoAmIRequest.OID;
+    }
+
+    @Override
+    public byte[] getEncodedValue() {
+      return _authzId.getBytes(StandardCharsets.UTF_8);
+    }
   }
 
   /// Opens a context bound as the given name, on the first server that answers.
