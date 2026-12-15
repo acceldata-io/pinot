@@ -18,14 +18,17 @@
  */
 package org.apache.pinot.plugin.auth.ldap;
 
+import com.unboundid.asn1.ASN1OctetString;
 import com.unboundid.ldap.listener.InMemoryDirectoryServer;
 import com.unboundid.ldap.listener.InMemoryDirectoryServerConfig;
 import com.unboundid.ldap.listener.InMemoryListenerConfig;
+import com.unboundid.ldap.listener.interceptor.InMemoryInterceptedExtendedResult;
 import com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchRequest;
 import com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSimpleBindRequest;
 import com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSimpleBindResult;
 import com.unboundid.ldap.listener.interceptor.InMemoryOperationInterceptor;
 import com.unboundid.ldap.sdk.BindResult;
+import com.unboundid.ldap.sdk.ExtendedResult;
 import com.unboundid.ldap.sdk.Filter;
 import com.unboundid.ldap.sdk.LDAPException;
 import com.unboundid.ldap.sdk.ReadOnlySearchRequest;
@@ -34,6 +37,7 @@ import com.unboundid.ldap.sdk.SearchRequest;
 import com.unboundid.ldap.sdk.SearchResultReference;
 import com.unboundid.ldap.sdk.SearchScope;
 import com.unboundid.ldap.sdk.SimpleBindRequest;
+import com.unboundid.ldap.sdk.extensions.WhoAmIExtendedRequest;
 import com.unboundid.util.ssl.KeyStoreKeyManager;
 import com.unboundid.util.ssl.SSLUtil;
 import com.unboundid.util.ssl.TrustAllTrustManager;
@@ -64,9 +68,11 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 
 /// An embedded directory for the LDAP method's tests: an in-memory server with plain LDAP (StartTLS-capable), LDAPS
 /// and a second LDAPS listener whose certificate names another host, plus a trust store an operator would build. It
-/// imitates two Active Directory behaviours: a user principal name (`alice@example.com`) is accepted as bind name, and
-/// the in-chain matching rule (`member:1.2.840.113556.1.4.1941:=<dn>`) is answered with the groups reached through
-/// nested membership. Schema checking is off, so entries may carry `memberOf` and `sAMAccountName`.
+/// imitates Active Directory behaviours: a user principal name (`alice@example.com`) is accepted as bind name (the
+/// entry whose `userPrincipalName` it is, else the entry whose `sAMAccountName` is the part before `@`, else
+/// `uid=alice,ou=people`); the in-chain matching rule (`member:1.2.840.113556.1.4.1941:=<dn>`) is answered with the
+/// groups reached through nested membership; and, when asked, "Who am I?" is answered as `u:EXAMPLE\<sAMAccountName>`.
+/// Schema checking is off, so entries may carry `memberOf`, `userPrincipalName` and `sAMAccountName`.
 final class EmbeddedLdap implements AutoCloseable {
   static final String BASE = "dc=example,dc=com";
   static final String IN_CHAIN = "1.2.840.113556.1.4.1941";
@@ -104,6 +110,9 @@ final class EmbeddedLdap implements AutoCloseable {
   volatile boolean _usersReadOnlySelf;
   /// Delay of every bind, so that parallel sign-ins overlap (0 = none).
   volatile long _bindDelayMs;
+  /// The answer to "Who am I?": `dn` (the bound DN, as OpenLDAP answers), `account` (`u:EXAMPLE\<sAMAccountName>`,
+  /// as Active Directory answers) or `unsupported` (protocolError, as a server without the operation answers).
+  volatile String _whoAmI = "dn";
   final Map<Long, String> _boundDnByConnection = new ConcurrentHashMap<>();
 
   EmbeddedLdap(String... ldif)
@@ -137,9 +146,26 @@ final class EmbeddedLdap implements AutoCloseable {
         String name = bind.getBindDN();
         _bindsByName.computeIfAbsent(name.toLowerCase(Locale.ROOT), k -> new AtomicInteger()).incrementAndGet();
         if (name.endsWith("@example.com")) {
-          request.setRequest(new SimpleBindRequest("uid=" + name.substring(0, name.indexOf('@')) + ",ou=people," + BASE,
-              bind.getPassword().getValue()));
+          request.setRequest(new SimpleBindRequest(principalNameDn(name), bind.getPassword().getValue()));
         }
+      }
+
+      @Override
+      public void processExtendedResult(InMemoryInterceptedExtendedResult result) {
+        if (!WhoAmIExtendedRequest.WHO_AM_I_REQUEST_OID.equals(result.getRequest().getOID())
+            || "dn".equals(_whoAmI)) {
+          return;
+        }
+        int messageId = result.getResult().getMessageID();
+        if ("unsupported".equals(_whoAmI)) {
+          result.setResult(new ExtendedResult(messageId, ResultCode.PROTOCOL_ERROR, "unsupported extended operation",
+              null, null, null, null, null));
+          return;
+        }
+        String dn = _boundDnByConnection.get(result.getConnectionID());
+        String account = dn == null ? null : accountName(dn);
+        result.setResult(new ExtendedResult(messageId, ResultCode.SUCCESS, null, null, null, null,
+            new ASN1OctetString(account == null ? "" : "u:EXAMPLE\\" + account), null));
       }
 
       @Override
@@ -229,6 +255,33 @@ final class EmbeddedLdap implements AutoCloseable {
       }
     }
     return null;
+  }
+
+  /// The entry a principal name binds as, as Active Directory resolves it.
+  private String principalNameDn(String name) {
+    try {
+      List<com.unboundid.ldap.sdk.SearchResultEntry> found = _server.search(BASE, SearchScope.SUB,
+          Filter.createEqualityFilter("userPrincipalName", name)).getSearchEntries();
+      if (found.size() == 1) {
+        return found.get(0).getDN();
+      }
+      String account = name.substring(0, name.indexOf('@'));
+      found = _server.search(BASE, SearchScope.SUB, Filter.createEqualityFilter("sAMAccountName", account))
+          .getSearchEntries();
+      return found.size() == 1 ? found.get(0).getDN() : "uid=" + account + ",ou=people," + BASE;
+    } catch (LDAPException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  @Nullable
+  private String accountName(String dn) {
+    try {
+      com.unboundid.ldap.sdk.Entry entry = _server.getEntry(dn);
+      return entry == null ? null : entry.getAttributeValue("sAMAccountName");
+    } catch (LDAPException e) {
+      throw new IllegalStateException(e);
+    }
   }
 
   /// Groups with `member: <dn>`, then their groups, and so on.

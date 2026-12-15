@@ -67,7 +67,14 @@ public class LdapAuthenticatorTest {
         "dn: cn=bind\\, sales,ou=Sales\\, East," + BASE, "objectClass: person", "cn: bind, sales", "sn: s",
         "userPassword: sales-bind-test-password", "",
         "dn: uid=alice2,ou=people," + BASE, "objectClass: inetOrgPerson", "uid: alice2", "cn: Alice", "sn: A",
-        "userPassword: other-test-password");
+        "userPassword: other-test-password", "",
+        // Active Directory style accounts: the principal name bob@example.com belongs to the account anna, not bob
+        "dn: cn=anna,ou=people," + BASE, "objectClass: person", "cn: anna", "sn: A", "sAMAccountName: anna",
+        "userPrincipalName: bob@example.com", "userPassword: anna-test-password", "",
+        "dn: cn=bob,ou=people," + BASE, "objectClass: person", "cn: bob", "sn: B", "sAMAccountName: bob",
+        "userPassword: bob-test-password", "",
+        "dn: cn=carol,ou=people," + BASE, "objectClass: person", "cn: carol", "sn: C", "sAMAccountName: carol",
+        "userPrincipalName: carol@example.com", "userPassword: carol-test-password");
     _ldapPort = _ldap._ldapPort;
     _ldapsPort = _ldap._ldapsPort;
     _otherHostPort = _ldap._otherHostPort;
@@ -188,6 +195,61 @@ public class LdapAuthenticatorTest {
     // A principal-name pattern needs a search base to read the entry
     config.remove("user.search.base");
     expectThrows(IllegalArgumentException.class, () -> authenticator(config));
+  }
+
+  private Map<String, Object> principalNameConfig() {
+    Map<String, Object> config = ldaps();
+    config.remove("bind.dn");
+    config.remove("bind.password.alias");
+    config.put("bind.mode", "direct");
+    config.put("user.dn.pattern", "{0}@example.com");
+    config.put("user.search.filter", "(sAMAccountName={0})");
+    config.put("user.name.attribute", "sAMAccountName");
+    return config;
+  }
+
+  @Test
+  public void testDirectBindWithPrincipalNameSignsInOnlyAsTheBoundAccount() {
+    // bob@example.com is the principal name of the account anna: with anna's password it binds as anna, and the
+    // filter finds the entry of bob. That sign-in must not yield bob
+    LdapAuthenticator authenticator = authenticator(principalNameConfig());
+    assertRefused(authenticator, basic("bob", "anna-test-password"), "Invalid user name or password");
+    // Normal sign-ins: confirmed by the entry's principal name (carol), or by "Who am I?" (anna, whose principal name
+    // is not anna@example.com)
+    PinotPrincipal carol = authenticator.authenticate(basic("carol", "carol-test-password"));
+    assertEquals(carol.getUser(), "carol");
+    assertEquals(carol.getClaims().get("dn"), "cn=carol,ou=people," + BASE);
+    PinotPrincipal anna = authenticator.authenticate(basic("anna", "anna-test-password"));
+    assertEquals(anna.getUser(), "anna");
+    assertEquals(anna.getClaims().get("dn"), "cn=anna,ou=people," + BASE);
+  }
+
+  @Test
+  public void testDirectBindWithPrincipalNameAndActiveDirectoryWhoAmI() {
+    // Active Directory answers "Who am I?" with DOMAIN\sAMAccountName
+    _ldap._whoAmI = "account";
+    try {
+      LdapAuthenticator authenticator = authenticator(principalNameConfig());
+      assertRefused(authenticator, basic("bob", "anna-test-password"), "Invalid user name or password");
+      assertEquals(authenticator.authenticate(basic("anna", "anna-test-password")).getUser(), "anna");
+      assertEquals(authenticator.authenticate(basic("carol", "carol-test-password")).getUser(), "carol");
+    } finally {
+      _ldap._whoAmI = "dn";
+    }
+  }
+
+  @Test
+  public void testDirectBindWithPrincipalNameRefusedWhenTheAccountCannotBeConfirmed() {
+    // Without "Who am I?" only an entry carrying the bind name as its principal name is confirmed
+    _ldap._whoAmI = "unsupported";
+    try {
+      LdapAuthenticator authenticator = authenticator(principalNameConfig());
+      assertRefused(authenticator, basic("bob", "anna-test-password"), "Invalid user name or password");
+      assertRefused(authenticator, basic("anna", "anna-test-password"), "Invalid user name or password");
+      assertEquals(authenticator.authenticate(basic("carol", "carol-test-password")).getUser(), "carol");
+    } finally {
+      _ldap._whoAmI = "dn";
+    }
   }
 
   @Test
