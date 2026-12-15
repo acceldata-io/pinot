@@ -112,6 +112,15 @@ final class GuardedHandler {
     return _name;
   }
 
+  /// Whether a refusal from [#validate] is a failure to check the token (the provider unavailable or timing out, a
+  /// handler error, an interrupted call) rather than the handler rejecting it. A failure says nothing about the token.
+  static boolean isFailure(AuthenticationException e) {
+    String message = e.getMessage();
+    return message != null && (message.startsWith("Identity provider unavailable")
+        || message.startsWith("Identity provider timeout") || message.startsWith("Token handler error")
+        || message.startsWith("Interrupted while checking the token"));
+  }
+
   /// @return the identity, or `null` when the handler does not recognise the token
   /// @throws AuthenticationException when the token is rejected, the handler fails or it times out
   @Nullable
