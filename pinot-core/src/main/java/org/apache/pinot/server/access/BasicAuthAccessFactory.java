@@ -75,7 +75,15 @@ public class BasicAuthAccessFactory implements AccessControlFactory {
       if (!principal.isPresent()) {
         throw new NotAuthorizedException("Basic");
       }
-      return new BasicAuthorizationResultImpl(principal.get().hasExplicitPermission(ADMIN_PERMISSION));
+      return new BasicAuthorizationResultImpl(isAdmin(principal.get()));
+    }
+
+    /// A principal granted `admin` explicitly, or a principal without a `permissions` list (which has always meant
+    /// every permission) that is not limited to some tables: the admin API acts on the whole server, so a principal
+    /// confined to a subset of tables must not reach it.
+    private static boolean isAdmin(BasicAuthPrincipal principal) {
+      return principal.hasExplicitPermission(ADMIN_PERMISSION)
+          || (principal.hasPermission(ADMIN_PERMISSION) && principal.hasUnrestrictedTableAccess());
     }
 
     @Override
