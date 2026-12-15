@@ -18,7 +18,10 @@
  */
 package org.apache.pinot.common.response.broker;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonPropertyOrder;
+import javax.annotation.Nullable;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.CursorResponse;
 
@@ -37,8 +40,10 @@ import org.apache.pinot.common.response.CursorResponse;
     "groupsTrimmed",
     // Fields specific to CursorResponse
     "offset", "numRows", "cursorResultWriteTimeMs", "cursorFetchTimeMs", "submissionTimeMs", "expirationTimeMs",
-    "brokerHost", "brokerPort", "bytesWritten"
+    "brokerHost", "brokerPort", "bytesWritten", "requesterPrincipal"
 })
+// Stored responses are read back by brokers of other versions sharing the response store: ignore fields added later
+@JsonIgnoreProperties(ignoreUnknown = true)
 public class CursorResponseNative extends BrokerResponseNative implements CursorResponse {
   private int _offset;
   private int _numRows;
@@ -49,6 +54,7 @@ public class CursorResponseNative extends BrokerResponseNative implements Cursor
   private String _brokerHost;
   private int _brokerPort;
   private long _bytesWritten;
+  private String _requesterPrincipal;
 
   public CursorResponseNative() {
   }
@@ -181,5 +187,18 @@ public class CursorResponseNative extends BrokerResponseNative implements Cursor
   @Override
   public long getCursorFetchTimeMs() {
     return _cursorFetchTimeMs;
+  }
+
+  @Override
+  public void setRequesterPrincipal(@Nullable String requesterPrincipal) {
+    _requesterPrincipal = requesterPrincipal;
+  }
+
+  // Left out when unknown, so that responses without an owner serialize exactly as before
+  @JsonInclude(JsonInclude.Include.NON_NULL)
+  @Nullable
+  @Override
+  public String getRequesterPrincipal() {
+    return _requesterPrincipal;
   }
 }

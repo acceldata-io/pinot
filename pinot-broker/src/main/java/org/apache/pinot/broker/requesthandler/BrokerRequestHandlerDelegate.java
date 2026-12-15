@@ -26,6 +26,7 @@ import java.util.concurrent.Executor;
 import javax.annotation.Nullable;
 import javax.ws.rs.core.HttpHeaders;
 import org.apache.hc.client5.http.io.HttpClientConnectionManager;
+import org.apache.pinot.broker.broker.AccessControlFactory;
 import org.apache.pinot.common.cursors.AbstractResponseStore;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.CursorResponse;
@@ -52,14 +53,29 @@ public class BrokerRequestHandlerDelegate implements BrokerRequestHandler {
   private final MultiStageBrokerRequestHandler _multiStageBrokerRequestHandler;
   private final TimeSeriesRequestHandler _timeSeriesRequestHandler;
   private final AbstractResponseStore _responseStore;
+  @Nullable
+  private final AccessControlFactory _accessControlFactory;
 
   public BrokerRequestHandlerDelegate(BaseSingleStageBrokerRequestHandler singleStageBrokerRequestHandler,
       @Nullable MultiStageBrokerRequestHandler multiStageBrokerRequestHandler,
       @Nullable TimeSeriesRequestHandler timeSeriesRequestHandler, AbstractResponseStore responseStore) {
+    this(singleStageBrokerRequestHandler, multiStageBrokerRequestHandler, timeSeriesRequestHandler, responseStore,
+        null);
+  }
+
+  /**
+   * @param accessControlFactory used to record the principal that ran a cursor query with its stored results, so that
+   *     only that principal can read them; {@code null} stores results without an owner
+   */
+  public BrokerRequestHandlerDelegate(BaseSingleStageBrokerRequestHandler singleStageBrokerRequestHandler,
+      @Nullable MultiStageBrokerRequestHandler multiStageBrokerRequestHandler,
+      @Nullable TimeSeriesRequestHandler timeSeriesRequestHandler, AbstractResponseStore responseStore,
+      @Nullable AccessControlFactory accessControlFactory) {
     _singleStageBrokerRequestHandler = singleStageBrokerRequestHandler;
     _multiStageBrokerRequestHandler = multiStageBrokerRequestHandler;
     _timeSeriesRequestHandler = timeSeriesRequestHandler;
     _responseStore = responseStore;
+    _accessControlFactory = accessControlFactory;
   }
 
   @Nullable
@@ -124,7 +140,8 @@ public class BrokerRequestHandlerDelegate implements BrokerRequestHandler {
         requestContext, httpHeaders);
 
     if (response.getExceptionsSize() == 0 && QueryOptionsUtils.isGetCursor(sqlNodeAndOptions.getOptions())) {
-      response = getCursorResponse(QueryOptionsUtils.getCursorNumRows(sqlNodeAndOptions.getOptions()), response);
+      response = getCursorResponse(QueryOptionsUtils.getCursorNumRows(sqlNodeAndOptions.getOptions()), response,
+          requesterIdentity);
     }
     return response;
   }
@@ -204,14 +221,19 @@ public class BrokerRequestHandlerDelegate implements BrokerRequestHandler {
     return _singleStageBrokerRequestHandler.getRequestIdByClientId(clientQueryId);
   }
 
-  private CursorResponse getCursorResponse(Integer numRows, BrokerResponse response)
+  private CursorResponse getCursorResponse(Integer numRows, BrokerResponse response,
+      @Nullable RequesterIdentity requesterIdentity)
       throws Exception {
     if (numRows == null) {
       throw new RuntimeException(
           "numRows not specified when requesting a cursor for request id: " + response.getRequestId());
     }
+    String requesterPrincipal = null;
+    if (_accessControlFactory != null && requesterIdentity != null) {
+      requesterPrincipal = _accessControlFactory.create().getPrincipalName(requesterIdentity);
+    }
     long cursorStoreStartTimeMs = System.currentTimeMillis();
-    _responseStore.storeResponse(response);
+    _responseStore.storeResponse(response, requesterPrincipal);
     long cursorStoreTimeMs = System.currentTimeMillis() - cursorStoreStartTimeMs;
     CursorResponse cursorResponse = _responseStore.handleCursorRequest(response.getRequestId(), 0, numRows);
     cursorResponse.setCursorResultWriteTimeMs(cursorStoreTimeMs);

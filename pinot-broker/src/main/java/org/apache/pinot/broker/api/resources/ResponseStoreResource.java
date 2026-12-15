@@ -54,6 +54,7 @@ import org.apache.pinot.core.auth.Authorize;
 import org.apache.pinot.core.auth.ManualAuthorization;
 import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
+import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.glassfish.grizzly.http.server.Request;
@@ -189,12 +190,19 @@ public class ResponseStoreResource {
     if (_responseStore.exists(requestId)) {
       CursorResponse response = _responseStore.readResponse(requestId);
       AccessControl accessControl = _accessControlFactory.create();
-      TableAuthorizationResult result = accessControl.authorize(
-          PinotClientRequest.makeHttpIdentity(requestContext),
-          response.getTablesQueried());
+      RequesterIdentity requesterIdentity = PinotClientRequest.makeHttpIdentity(requestContext);
+      TableAuthorizationResult result = accessControl.authorize(requesterIdentity, response.getTablesQueried());
       if (!result.hasAccess()) {
         throw new WebApplicationException(
             Response.status(Response.Status.FORBIDDEN).entity(result.getFailureMessage()).build());
+      }
+      // Stored results were produced with the row filters of the principal that ran the query, so only that principal
+      // may read them. Results stored without an owner (older brokers, or an access control that does not name
+      // principals) keep the table check above only.
+      String owner = response.getRequesterPrincipal();
+      if (owner != null && !owner.equals(accessControl.getPrincipalName(requesterIdentity))) {
+        throw new WebApplicationException(Response.status(Response.Status.FORBIDDEN)
+            .entity(String.format("Query results for %s belong to another user.", requestId)).build());
       }
     } else {
       throw new WebApplicationException(Response.status(Response.Status.NOT_FOUND)

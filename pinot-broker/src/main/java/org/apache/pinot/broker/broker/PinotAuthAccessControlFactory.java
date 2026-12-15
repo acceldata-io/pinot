@@ -190,6 +190,12 @@ public class PinotAuthAccessControlFactory extends AccessControlFactory {
       return filters.isEmpty() ? TableRowColAccessResultImpl.unrestricted() : new TableRowColAccessResultImpl(filters);
     }
 
+    /// The cluster has exactly one authentication method, so the user name identifies the principal.
+    @Override
+    public String getPrincipalName(RequesterIdentity requesterIdentity) {
+      return authenticate(requesterIdentity).getUser();
+    }
+
     private boolean canQuery(PinotPrincipal principal, String table) {
       return _enforcer.isAllowed(principal,
           AccessEnforcer.request(TargetType.TABLE, table, null, Permission.READ, QUERY_ACCESS_TYPE))

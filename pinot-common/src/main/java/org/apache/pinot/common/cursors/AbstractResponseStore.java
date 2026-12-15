@@ -20,6 +20,7 @@ package org.apache.pinot.common.cursors;
 
 import java.util.ArrayList;
 import java.util.List;
+import javax.annotation.Nullable;
 import org.apache.pinot.common.metrics.BrokerMeter;
 import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.response.BrokerResponse;
@@ -133,9 +134,21 @@ public abstract class AbstractResponseStore implements ResponseStore {
    */
   public void storeResponse(BrokerResponse response)
       throws Exception {
+    storeResponse(response, null);
+  }
+
+  /**
+   * Stores the response of a query run by the given principal. Only that principal may read the stored results later.
+   *
+   * @param requesterPrincipal name of the authenticated principal that ran the query, or {@code null} when the access
+   *     control does not identify principals by name (the results are then protected by table authorization only)
+   */
+  public void storeResponse(BrokerResponse response, @Nullable String requesterPrincipal)
+      throws Exception {
     String requestId = response.getRequestId();
 
     CursorResponse cursorResponse = new CursorResponseNative(response);
+    cursorResponse.setRequesterPrincipal(requesterPrincipal);
 
     long submissionTimeMs = System.currentTimeMillis();
     // Initialize all CursorResponse specific metadata

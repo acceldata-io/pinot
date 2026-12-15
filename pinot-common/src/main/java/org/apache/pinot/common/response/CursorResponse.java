@@ -18,6 +18,8 @@
  */
 package org.apache.pinot.common.response;
 
+import javax.annotation.Nullable;
+
 public interface CursorResponse extends BrokerResponse {
 
   void setBrokerHost(String brokerHost);
@@ -129,4 +131,17 @@ public interface CursorResponse extends BrokerResponse {
    * @return number of bytes written
    */
   long getBytesWritten();
+
+  /**
+   * Sets the name of the authenticated principal that ran the query. Only that principal may read the stored results.
+   * {@code null} when the access control does not identify principals by name.
+   */
+  void setRequesterPrincipal(@Nullable String requesterPrincipal);
+
+  /**
+   * Returns the name of the authenticated principal that ran the query, or {@code null} when it is not known (results
+   * stored by an older broker, or an access control that does not identify principals by name).
+   */
+  @Nullable
+  String getRequesterPrincipal();
 }
