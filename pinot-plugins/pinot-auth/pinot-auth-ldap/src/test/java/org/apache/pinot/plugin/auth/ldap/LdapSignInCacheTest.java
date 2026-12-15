@@ -22,9 +22,18 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.IntFunction;
 import org.apache.pinot.plugin.auth.spi.AuthenticationException;
+import org.apache.pinot.plugin.auth.spi.PinotPrincipal;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -179,6 +188,121 @@ public class LdapSignInCacheTest {
     }
     assertTrue(_ldap.locked(ALICE_DN));
     refused(authenticator, "alice", "alice-pw");
+  }
+
+  @Test
+  public void testWrongPasswordsOfOthersDoNotLockOutTheRightPassword() {
+    LdapAuthenticator authenticator = authenticator("failure.max.attempts", "2");
+    assertEquals(authenticator.authenticate(basic("alice", "alice-pw")).getUser(), "alice");
+    // Someone else sends wrong passwords for alice until she is throttled
+    for (int i = 0; i < 10; i++) {
+      refused(authenticator, "alice", "guess-" + i);
+    }
+    assertEquals(_ldap.binds(ALICE_DN), 3);
+    // Her own password, which the directory accepted, still signs her in (from the cache)
+    assertEquals(authenticator.authenticate(basic("alice", "alice-pw")).getUser(), "alice");
+    assertEquals(_ldap.binds(ALICE_DN), 3);
+    // After the cache's time to live, while the guessing goes on, it is checked by the directory, not throttled
+    advance(301);
+    for (int i = 0; i < 10; i++) {
+      refused(authenticator, "alice", "more-guesses-" + i);
+    }
+    assertEquals(_ldap.binds(ALICE_DN), 5);
+    assertEquals(authenticator.authenticate(basic("alice", "alice-pw")).getUser(), "alice");
+    assertEquals(_ldap.binds(ALICE_DN), 6);
+    // A password never accepted is still throttled
+    for (int i = 0; i < 10; i++) {
+      refused(authenticator, "alice", "late-guess-" + i);
+    }
+    assertEquals(_ldap.binds(ALICE_DN), 8);
+  }
+
+  @Test
+  public void testServiceAccountKeepsSigningInWhileOthersSendWrongPasswords() {
+    LdapAuthenticator authenticator = authenticator("failure.max.attempts", "2");
+    assertTrue(authenticator.authenticate(basic("svc-pinot", "svc-pw")).isServiceAccount());
+    // Wrong passwords for the service account, as anyone able to reach Pinot could send: throttled like any user, so
+    // the directory sees no more than failure.max.attempts of them within the window
+    for (int i = 0; i < 10; i++) {
+      refused(authenticator, "svc-pinot", "guess-" + i);
+    }
+    assertEquals(_ldap.binds(SVC_DN), 1 + 2);
+    // Pinot's sign-in with the right password is not refused (from the cache)
+    assertTrue(authenticator.authenticate(basic("svc-pinot", "svc-pw")).isServiceAccount());
+    assertTrue(authenticator.authenticate(basic("SVC-PINOT", "svc-pw")).isServiceAccount());
+    assertEquals(_ldap.binds(SVC_DN), 3);
+    // After the service cache time (1 hour), while the guessing goes on: the guesses are throttled again, the right
+    // password is checked by the directory and accepted
+    advance(3601);
+    for (int i = 0; i < 10; i++) {
+      refused(authenticator, "svc-pinot", "more-guesses-" + i);
+    }
+    assertEquals(_ldap.binds(SVC_DN), 3 + 2);
+    assertTrue(authenticator.authenticate(basic("svc-pinot", "svc-pw")).isServiceAccount());
+    assertEquals(_ldap.binds(SVC_DN), 6);
+  }
+
+  @Test
+  public void testParallelSignInsWithTheSameWrongPasswordMakeOneBind()
+      throws Exception {
+    LdapAuthenticator authenticator = authenticator();
+    _ldap._bindDelayMs = 300;
+    // A client retrying a stale password with 10 parallel requests: the directory sees one wrong password
+    List<String> answers = parallel(10, i -> authenticator.authenticate(basic("alice", "stale")));
+    assertEquals(_ldap.binds(ALICE_DN), 1);
+    for (String answer : answers) {
+      assertEquals(answer, "Invalid user name or password");
+    }
+    // The same with the right password: one bind, all signed in
+    answers = parallel(10, i -> authenticator.authenticate(basic("alice", "alice-pw")));
+    assertEquals(_ldap.binds(ALICE_DN), 2);
+    for (String answer : answers) {
+      assertEquals(answer, "alice");
+    }
+  }
+
+  @Test
+  public void testParallelWrongPasswordsStayWithinTheThrottle()
+      throws Exception {
+    _ldap._lockoutThreshold = 3;
+    LdapAuthenticator authenticator = authenticator("failure.max.attempts", "2");
+    _ldap._bindDelayMs = 300;
+    // 10 different stale passwords at the same time: no more binds than the throttle allows
+    List<String> answers = parallel(10, i -> authenticator.authenticate(basic("alice", "stale-" + i)));
+    assertTrue(_ldap.binds(ALICE_DN) <= 2, "binds: " + _ldap.binds(ALICE_DN));
+    assertFalse(_ldap.locked(ALICE_DN));
+    for (String answer : answers) {
+      assertEquals(answer, "Invalid user name or password");
+    }
+  }
+
+  /// Runs the sign-ins at the same time; the user name of each, or the message it was refused with.
+  private static List<String> parallel(int count, IntFunction<PinotPrincipal> signIn)
+      throws Exception {
+    ExecutorService pool = Executors.newFixedThreadPool(count);
+    try {
+      CountDownLatch start = new CountDownLatch(1);
+      List<Future<String>> futures = new ArrayList<>();
+      for (int i = 0; i < count; i++) {
+        int n = i;
+        futures.add(pool.submit(() -> {
+          start.await();
+          try {
+            return signIn.apply(n).getUser();
+          } catch (AuthenticationException e) {
+            return e.getMessage();
+          }
+        }));
+      }
+      start.countDown();
+      List<String> answers = new ArrayList<>();
+      for (Future<String> future : futures) {
+        answers.add(future.get(60, TimeUnit.SECONDS));
+      }
+      return answers;
+    } finally {
+      pool.shutdownNow();
+    }
   }
 
   @Test

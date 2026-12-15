@@ -102,6 +102,8 @@ final class EmbeddedLdap implements AutoCloseable {
   /// Access rule of many directories: a user bound as an entry under ou=people may read only that entry (searches of
   /// any other base answer "no such object", as OpenLDAP does for a base the connection may not read). Off by default.
   volatile boolean _usersReadOnlySelf;
+  /// Delay of every bind, so that parallel sign-ins overlap (0 = none).
+  volatile long _bindDelayMs;
   final Map<Long, String> _boundDnByConnection = new ConcurrentHashMap<>();
 
   EmbeddedLdap(String... ldif)
@@ -124,6 +126,13 @@ final class EmbeddedLdap implements AutoCloseable {
       @Override
       public void processSimpleBindRequest(InMemoryInterceptedSimpleBindRequest request) {
         _binds.incrementAndGet();
+        if (_bindDelayMs > 0) {
+          try {
+            Thread.sleep(_bindDelayMs);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+        }
         SimpleBindRequest bind = request.getRequest();
         String name = bind.getBindDN();
         _bindsByName.computeIfAbsent(name.toLowerCase(Locale.ROOT), k -> new AtomicInteger()).incrementAndGet();

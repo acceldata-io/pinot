@@ -30,6 +30,9 @@ import java.util.Base64;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import javax.annotation.Nullable;
 import org.apache.pinot.plugin.auth.spi.AuthCredential;
 import org.apache.pinot.plugin.auth.spi.AuthMethod;
@@ -57,7 +60,11 @@ import org.slf4j.LoggerFactory;
 ///   any other sign-in, and this user with another password, is checked against the directory as usual.
 /// - `required.group`: when set, only members of this group may sign in (compared case-insensitively).
 /// - Sign-in caching, the failure cache and the per-user throttle that protects directory accounts from lockout by
-///   client retry loops: see [LdapSignInCache].
+///   client retry loops: see [LdapSignInCache]. The password the directory last accepted for a user (service accounts
+///   included) is not refused by the throttle, so wrong passwords sent by others cannot lock a user out of Pinot.
+///   Pinot's own service account (`service.token.alias`) is checked locally and never throttled.
+/// - Parallel sign-ins with the same user name and password share one directory check: the directory sees one bind
+///   (and at most one wrong password), whatever the number of requests waiting for it.
 ///
 /// A rejected sign-in answers 401 with `WWW-Authenticate: Basic realm="pinot"`; the reason is logged, never the
 /// password. When no directory server answers, the request is refused (never let through). Thread-safe after
@@ -72,6 +79,8 @@ public class LdapAuthenticator implements PinotAuthenticator {
   @Nullable
   private String _requiredGroup;
   private LdapSignInCache _cache;
+  /// Directory checks running, by user and password (see [#checkOnce])
+  private final ConcurrentHashMap<String, CompletableFuture<LdapDirectory.User>> _inFlight = new ConcurrentHashMap<>();
   /// Pinot's own service account and its password, from `service.token.alias` (null: not set)
   @Nullable
   private String _localServiceUser;
@@ -125,34 +134,12 @@ public class LdapAuthenticator implements PinotAuthenticator {
           return new PinotPrincipal(user, Set.of(), AuthMethod.LDAP, true, Map.of());
         }
         LdapSignInCache.Lookup cached = _cache.lookup(user, password);
-        switch (cached._verdict) {
-          case CACHED:
-            AuthMetrics.mark(METRICS + "cacheHits");
-            return principal(cached._user);
-          case REPEATED_FAILURE:
-            AuthMetrics.mark(METRICS + "rejected");
-            throw new AuthenticationException("Invalid user name or password", CHALLENGE);
-          case THROTTLED:
-            AuthMetrics.mark(METRICS + "throttled");
-            LOGGER.warn("LDAP sign-in of '{}' refused without asking the directory: too many wrong passwords recently",
-                user);
-            throw new AuthenticationException("Invalid user name or password", CHALLENGE);
-          default:
-            break;
+        if (cached._verdict == LdapSignInCache.Verdict.CACHED) {
+          AuthMetrics.mark(METRICS + "cacheHits");
+          return principal(cached._user);
         }
-        LdapDirectory.User found;
-        try {
-          found = _directory.authenticate(user, password);
-        } catch (LdapDirectory.InvalidCredentialsException e) {
-          _cache.refused(user, password);
-          throw e;
-        }
-        if (_requiredGroup != null && found._groups.stream().noneMatch(_requiredGroup::equalsIgnoreCase)) {
-          throw new LdapDirectory.InvalidCredentialsException("not a member of the required group " + _requiredGroup);
-        }
-        _cache.accepted(user, password, found, _serviceUsers.contains(found._name));
-        AuthMetrics.mark(METRICS + "accepted");
-        return principal(found);
+        refuseWithoutDirectory(cached, user);
+        return principal(checkOnce(user, password));
       } catch (LdapDirectory.InvalidCredentialsException e) {
         AuthMetrics.mark(METRICS + "rejected");
         LOGGER.info("LDAP sign-in of '{}' refused: {}", user, e.getMessage());
@@ -166,6 +153,101 @@ public class LdapAuthenticator implements PinotAuthenticator {
       }
     } finally {
       Arrays.fill(decoded, '\0');
+    }
+  }
+
+  /// Refuses a sign-in the caches answer as refused (the same wrong password again, or a throttled user).
+  private static void refuseWithoutDirectory(LdapSignInCache.Lookup lookup, String user) {
+    switch (lookup._verdict) {
+      case REPEATED_FAILURE:
+        AuthMetrics.mark(METRICS + "rejected");
+        throw new AuthenticationException("Invalid user name or password", CHALLENGE);
+      case THROTTLED:
+        AuthMetrics.mark(METRICS + "throttled");
+        LOGGER.warn("LDAP sign-in of '{}' refused without asking the directory: too many wrong passwords recently",
+            user);
+        throw new AuthenticationException("Invalid user name or password", CHALLENGE);
+      default:
+        break;
+    }
+  }
+
+  /// Checks the password with the directory, at most once at a time per user and password: a sign-in that arrives
+  /// while the same one is being checked waits for that check's outcome instead of binding again, so a client retrying
+  /// a stale password in parallel costs the directory account one wrong password, not one per request.
+  private LdapDirectory.User checkOnce(String user, char[] password)
+      throws LdapDirectory.InvalidCredentialsException, LdapDirectory.DirectoryUnavailableException {
+    String key = _cache.flightKey(user, password);
+    CompletableFuture<LdapDirectory.User> mine = new CompletableFuture<>();
+    CompletableFuture<LdapDirectory.User> running = _inFlight.putIfAbsent(key, mine);
+    if (running != null) {
+      AuthMetrics.mark(METRICS + "sharedChecks");
+      return outcome(running);
+    }
+    try {
+      LdapDirectory.User found = check(user, password);
+      mine.complete(found);
+      return found;
+    } catch (Throwable e) {
+      mine.completeExceptionally(e);
+      throw e;
+    } finally {
+      _inFlight.remove(key, mine);
+    }
+  }
+
+  /// One directory check, its outcome recorded in the caches before it is shared with waiting sign-ins.
+  private LdapDirectory.User check(String user, char[] password)
+      throws LdapDirectory.InvalidCredentialsException, LdapDirectory.DirectoryUnavailableException {
+    // Again, now counted as running: a check that ended since the first look may have answered this sign-in
+    LdapSignInCache.Lookup lookup = _cache.begin(user, password);
+    if (lookup._verdict == LdapSignInCache.Verdict.CACHED) {
+      AuthMetrics.mark(METRICS + "cacheHits");
+      return lookup._user;
+    }
+    refuseWithoutDirectory(lookup, user);
+    boolean recorded = false;
+    try {
+      LdapDirectory.User found;
+      try {
+        found = _directory.authenticate(user, password);
+      } catch (LdapDirectory.InvalidCredentialsException e) {
+        _cache.refused(user, password);
+        recorded = true;
+        throw e;
+      }
+      if (_requiredGroup != null && found._groups.stream().noneMatch(_requiredGroup::equalsIgnoreCase)) {
+        throw new LdapDirectory.InvalidCredentialsException("not a member of the required group " + _requiredGroup);
+      }
+      _cache.accepted(user, password, found, _serviceUsers.contains(found._name));
+      recorded = true;
+      AuthMetrics.mark(METRICS + "accepted");
+      return found;
+    } finally {
+      if (!recorded) {
+        _cache.ended(user);
+      }
+    }
+  }
+
+  /// The outcome of a check run by another sign-in.
+  private static LdapDirectory.User outcome(CompletableFuture<LdapDirectory.User> running)
+      throws LdapDirectory.InvalidCredentialsException, LdapDirectory.DirectoryUnavailableException {
+    try {
+      return running.join();
+    } catch (CompletionException e) {
+      Throwable cause = e.getCause();
+      if (cause instanceof LdapDirectory.InvalidCredentialsException) {
+        throw new LdapDirectory.InvalidCredentialsException(cause.getMessage());
+      }
+      if (cause instanceof LdapDirectory.DirectoryUnavailableException) {
+        throw new LdapDirectory.DirectoryUnavailableException(cause.getMessage(), cause);
+      }
+      if (cause instanceof AuthenticationException) {
+        AuthenticationException refused = (AuthenticationException) cause;
+        throw new AuthenticationException(refused.getMessage(), refused.getChallenge(), refused);
+      }
+      throw e;
     }
   }
 
