@@ -29,6 +29,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletionService;
 import java.util.concurrent.ConcurrentHashMap;
@@ -104,6 +105,7 @@ import org.apache.pinot.segment.local.function.GroovyFunctionEvaluator;
 import org.apache.pinot.spi.accounting.ThreadAccountant;
 import org.apache.pinot.spi.auth.AuthProvider;
 import org.apache.pinot.spi.auth.AuthorizationResult;
+import org.apache.pinot.spi.auth.BasicAuthorizationResultImpl;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
 import org.apache.pinot.spi.auth.TableRowColAccessResult;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
@@ -501,6 +503,23 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
           hasTableAccess(requesterIdentity, physicalTableNames, requestContext, httpHeaders);
       if (!authorizationResult.hasAccess()) {
         throwAccessDeniedError(requestId, query, requestContext, tableName, authorizationResult);
+      }
+
+      if (_enableRowColumnLevelAuth) {
+        // The row-filter rewrite works on a single table, while a logical table query is split into per-physical-table
+        // queries only at routing time, so a row filter of a physical table (or of the logical table) cannot be
+        // applied. Refuse the query instead of returning rows the principal is not allowed to see.
+        Set<String> filteredTableNames = new TreeSet<>(physicalTableNames);
+        filteredTableNames.add(tableName);
+        for (String filteredTableName : filteredTableNames) {
+          List<String> rowFilters =
+              accessControl.getRowColFilters(requesterIdentity, filteredTableName).getRLSFilters().orElse(null);
+          if (rowFilters != null && !rowFilters.isEmpty()) {
+            throwAccessDeniedError(requestId, query, requestContext, tableName, new BasicAuthorizationResultImpl(false,
+                "Row filters apply to table " + filteredTableName + ", and row filters cannot be applied to a query "
+                    + "on logical table " + tableName + ". Query the physical tables directly instead."));
+          }
+        }
       }
 
       // Validate QPS

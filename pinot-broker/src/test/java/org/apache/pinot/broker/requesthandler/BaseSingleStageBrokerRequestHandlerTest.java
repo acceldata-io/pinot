@@ -30,6 +30,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
+import javax.ws.rs.WebApplicationException;
+import javax.ws.rs.core.Response;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.pinot.broker.api.AccessControl;
@@ -57,9 +60,12 @@ import org.apache.pinot.spi.auth.TableRowColAccessResultImpl;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TenantConfig;
+import org.apache.pinot.spi.data.LogicalTableConfig;
+import org.apache.pinot.spi.data.PhysicalTableConfig;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.eventlistener.query.BrokerQueryEventListenerFactory;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
+import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.trace.LoggerConstants;
 import org.apache.pinot.spi.trace.RequestContext;
 import org.apache.pinot.spi.utils.CommonConstants;
@@ -423,8 +429,44 @@ public class BaseSingleStageBrokerRequestHandlerTest {
         "The query sent to the servers does not carry the row filter: " + filter);
   }
 
-  /// Access control that allows every table and returns {@link #RLS_ROW_FILTER} as the row filter of each table
-  private static AccessControlFactory rowFilteredAccessControlFactory() {
+  @Test
+  public void testLogicalTableQueryRefusedForRowFilteredPrincipal()
+      throws Exception {
+    // A row filter on one physical table of the logical table refuses the query
+    WebApplicationException e = Assert.expectThrows(WebApplicationException.class,
+        () -> runLogicalTableQuery("physB_OFFLINE"::equals));
+    Assert.assertEquals(e.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    Assert.assertTrue(e.getMessage().contains("physB_OFFLINE"), e.getMessage());
+    Assert.assertTrue(e.getMessage().contains("logical table " + LOGICAL_TABLE), e.getMessage());
+
+    // So does a row filter on the logical table itself
+    Assert.expectThrows(WebApplicationException.class, () -> runLogicalTableQuery(LOGICAL_TABLE::equals));
+
+    // A principal without row filters is not refused for row filters (the mocked quota then rejects the query)
+    BrokerResponse response = runLogicalTableQuery(table -> false);
+    Assert.assertEquals(response.getExceptions().get(0).getErrorCode(),
+        QueryErrorCode.TOO_MANY_REQUESTS.getId());
+  }
+
+  private static final String LOGICAL_TABLE = "logicalTable";
+
+  private static BrokerResponse runLogicalTableQuery(Predicate<String> filteredTables)
+      throws Exception {
+    TableCache tableCache = mock(TableCache.class);
+    LogicalTableConfig logicalTableConfig = new LogicalTableConfig();
+    logicalTableConfig.setTableName(LOGICAL_TABLE);
+    logicalTableConfig.setPhysicalTableConfigMap(
+        Map.of("physA_OFFLINE", new PhysicalTableConfig(), "physB_OFFLINE", new PhysicalTableConfig()));
+    when(tableCache.getLogicalTableConfig(LOGICAL_TABLE)).thenReturn(logicalTableConfig);
+    BaseSingleStageBrokerRequestHandler requestHandler =
+        newRowFilteredRequestHandler(tableCache, mock(QueryQuotaManager.class), new AtomicReference<>(),
+            LOGICAL_TABLE, filteredTables);
+    return requestHandler.handleRequest("SELECT lotId FROM " + LOGICAL_TABLE + " LIMIT 10");
+  }
+
+  /// Access control that allows every table and returns {@link #RLS_ROW_FILTER} as the row filter of the tables
+  /// accepted by `filteredTables`
+  private static AccessControlFactory rowFilteredAccessControlFactory(Predicate<String> filteredTables) {
     AccessControl accessControl = new AccessControl() {
       @Override
       public AuthorizationResult authorize(RequesterIdentity requesterIdentity, BrokerRequest brokerRequest) {
@@ -438,7 +480,8 @@ public class BaseSingleStageBrokerRequestHandlerTest {
 
       @Override
       public TableRowColAccessResult getRowColFilters(RequesterIdentity requesterIdentity, String table) {
-        return new TableRowColAccessResultImpl(List.of(RLS_ROW_FILTER));
+        return filteredTables.test(table) ? new TableRowColAccessResultImpl(List.of(RLS_ROW_FILTER))
+            : TableRowColAccessResultImpl.unrestricted();
       }
     };
     return new AccessControlFactory() {
@@ -450,9 +493,10 @@ public class BaseSingleStageBrokerRequestHandlerTest {
   }
 
   private static BaseSingleStageBrokerRequestHandler newRowFilteredRequestHandler(TableCache tableCache,
-      QueryQuotaManager queryQuotaManager, AtomicReference<BrokerRequest> serverRequest) {
+      QueryQuotaManager queryQuotaManager, AtomicReference<BrokerRequest> serverRequest, String queriedTable,
+      Predicate<String> filteredTables) {
     TableConfig tableCfg = mock(TableConfig.class);
-    when(tableCache.getActualTableName(anyString())).thenReturn(RLS_TABLE);
+    when(tableCache.getActualTableName(anyString())).thenReturn(queriedTable);
     // No column name map: column names are taken as written, without a schema
     when(tableCache.getColumnNameMap(anyString())).thenReturn(null);
     when(tableCache.getExpressionOverrideMap(anyString())).thenReturn(null);
@@ -476,7 +520,7 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     config.setProperty(Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH, true);
     BrokerQueryEventListenerFactory.init(config);
     return new BaseSingleStageBrokerRequestHandler(config, "testBrokerId", new BrokerRequestIdGenerator(),
-        routingManager, rowFilteredAccessControlFactory(), queryQuotaManager, tableCache,
+        routingManager, rowFilteredAccessControlFactory(filteredTables), queryQuotaManager, tableCache,
         ThreadAccountantUtils.getNoOpAccountant(), null) {
       @Override
       public void start() {
@@ -503,7 +547,8 @@ public class BaseSingleStageBrokerRequestHandlerTest {
       throws Exception {
     AtomicReference<BrokerRequest> serverRequest = new AtomicReference<>();
     BaseSingleStageBrokerRequestHandler requestHandler =
-        newRowFilteredRequestHandler(mock(TableCache.class), mock(QueryQuotaManager.class), serverRequest);
+        newRowFilteredRequestHandler(mock(TableCache.class), mock(QueryQuotaManager.class), serverRequest, RLS_TABLE,
+            table -> true);
     BrokerResponse response = requestHandler.handleRequest(query);
     BrokerRequest sent = serverRequest.get();
     Assert.assertNotNull(sent, "The query was not sent to the servers: " + response.toJsonString());
