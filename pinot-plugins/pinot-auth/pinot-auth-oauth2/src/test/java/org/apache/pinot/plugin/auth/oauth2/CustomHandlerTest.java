@@ -33,6 +33,7 @@ import java.nio.file.Path;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
@@ -147,6 +148,43 @@ public class CustomHandlerTest {
     assertTrue(e.getMessage().contains("timeout"), e.getMessage());
     assertTrue(System.currentTimeMillis() - start < 2000, "the timeout must not wait for the slow handler");
     authenticator.close();
+  }
+
+  /// Handler calls that do not run inline share a bounded pool: with every thread busy, a call for another token is
+  /// refused at once as unavailable instead of starting another thread, and served again once a thread is free.
+  @Test
+  public void testHandlerThreadsAreBounded()
+      throws Exception {
+    Map<String, Object> props = java("busy", "slow");
+    props.put("handler.busy.allow.classpath", "true");
+    props.put("handler.busy.timeout.ms", "10000");
+    props.put("handler.threads.max", "1");
+    OAuth2Authenticator authenticator = authenticator("busy", props);
+    try {
+      int before = ScriptedHandler.CALLS.get();
+      long unavailableBefore = meter("oauth2.handler.busy.unavailable");
+      CompletableFuture<PinotPrincipal> first = CompletableFuture.supplyAsync(() -> auth(authenticator, "ok-first"));
+      for (int i = 0; i < 100 && ScriptedHandler.CALLS.get() == before; i++) {
+        Thread.sleep(20);
+      }
+      assertEquals(ScriptedHandler.CALLS.get(), before + 1, "the first call must be running");
+      long start = System.currentTimeMillis();
+      AuthenticationException e = expectThrows(AuthenticationException.class, () -> auth(authenticator, "ok-second"));
+      assertTrue(e.getMessage().contains("Identity provider unavailable for busy"), e.getMessage());
+      assertTrue(System.currentTimeMillis() - start < 1000, "a busy pool must refuse at once, not wait");
+      assertEquals(ScriptedHandler.CALLS.get(), before + 1, "the refused call must not reach the handler");
+      assertEquals(meter("oauth2.handler.busy.unavailable"), unavailableBefore + 1);
+      assertEquals(first.get(10, TimeUnit.SECONDS).getUser(), "slow");
+      // The thread is free again (once its worker is back waiting for work)
+      Thread.sleep(200);
+      assertEquals(auth(authenticator, "ok-third").getUser(), "slow");
+    } finally {
+      authenticator.close();
+    }
+    Map<String, Object> invalid = java("busy", "accept");
+    invalid.put("handler.busy.allow.classpath", "true");
+    invalid.put("handler.threads.max", "0");
+    expectThrows(IllegalArgumentException.class, () -> authenticator("busy", invalid));
   }
 
   @Test

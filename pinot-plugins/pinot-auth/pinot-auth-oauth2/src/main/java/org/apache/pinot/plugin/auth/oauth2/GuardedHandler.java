@@ -28,8 +28,10 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.annotation.Nullable;
 import org.apache.pinot.plugin.auth.spi.AuthMethod;
 import org.apache.pinot.plugin.auth.spi.AuthMetrics;
@@ -52,7 +54,8 @@ import org.slf4j.LoggerFactory;
 /// A handler that only computes locally (`inline`, e.g. a JWT signature check against an already fetched key set) runs
 /// on the caller's thread: a hand-off to another thread would only add a context switch, and its remote calls (key set
 /// fetches) have their own connect and read timeouts. Every other handler runs on the guard's executor under
-/// `timeout.ms`.
+/// `timeout.ms`. The executor is bounded: a call it refuses because all its threads are busy is refused as
+/// "Identity provider unavailable", never accepted.
 ///
 /// Metrics (`pinot.auth.oauth2.handler.<name>.*`): `accepted` / `rejected` / `unavailable` count calls of the handler
 /// itself, `cacheHits` the requests answered from the cache or from a call already running for the same token, so the
@@ -61,6 +64,7 @@ final class GuardedHandler {
   private static final Logger LOGGER = LoggerFactory.getLogger(GuardedHandler.class);
   private static final int MAX_CACHE_ENTRIES = 10_000;
   private static final long EXPIRY_SKEW_SECONDS = 60;
+  private static final long BUSY_WARNING_INTERVAL_MS = 10_000;
 
   private final String _name;
   private final OAuthTokenHandler _handler;
@@ -73,6 +77,7 @@ final class GuardedHandler {
       AuthenticationException.challengeFor(AuthMethod.OAUTH2) + ", error=\"invalid_token\"";
   private final boolean _inline;
   private final ConcurrentHashMap<String, CachedIdentity> _cache = new ConcurrentHashMap<>();
+  private final AtomicLong _lastBusyWarningMs = new AtomicLong();
   // Calls running now, by token hash: the first request that misses the cache runs the call, the others wait for it
   private final ConcurrentHashMap<String, CompletableFuture<TokenIdentity>> _inFlight = new ConcurrentHashMap<>();
 
@@ -225,16 +230,28 @@ final class GuardedHandler {
     if (_inline) {
       return callInline(token);
     }
-    Future<TokenIdentity> result = _executor.submit(() -> {
-      Thread thread = Thread.currentThread();
-      ClassLoader previous = thread.getContextClassLoader();
-      thread.setContextClassLoader(_classLoader);
-      try {
-        return _handler.validate(token);
-      } finally {
-        thread.setContextClassLoader(previous);
+    Future<TokenIdentity> result;
+    try {
+      result = _executor.submit(() -> {
+        Thread thread = Thread.currentThread();
+        ClassLoader previous = thread.getContextClassLoader();
+        thread.setContextClassLoader(_classLoader);
+        try {
+          return _handler.validate(token);
+        } finally {
+          thread.setContextClassLoader(previous);
+        }
+      });
+    } catch (RejectedExecutionException e) {
+      long now = System.currentTimeMillis();
+      long last = _lastBusyWarningMs.get();
+      if (now - last >= BUSY_WARNING_INTERVAL_MS && _lastBusyWarningMs.compareAndSet(last, now)) {
+        LOGGER.warn("Token handler {}: every handler thread is busy (pinot.auth.oauth2.handler.threads.max); "
+            + "refusing tokens until a thread is free", _name);
       }
-    });
+      throw new AuthenticationException("Identity provider unavailable for " + _name + ": no free handler thread",
+          _challenge);
+    }
     try {
       return result.get(_timeoutMs, TimeUnit.MILLISECONDS);
     } catch (TimeoutException e) {
