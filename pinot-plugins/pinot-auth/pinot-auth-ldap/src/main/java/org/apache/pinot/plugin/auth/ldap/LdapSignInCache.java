@@ -27,7 +27,9 @@ import java.security.SecureRandom;
 import java.time.Clock;
 import java.util.ArrayDeque;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -45,8 +47,14 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 /// - Failure cache: the same wrong password presented again within `failure.cache.seconds` (default 30) is refused
 ///   without a bind.
 /// - Throttle: after `failure.max.attempts` (default 5) wrong passwords for a user within `failure.window.seconds`
-///   (default 60), further sign-ins of that user are refused without a bind until the window has passed. Keep the
-///   attempts below the directory's lockout threshold.
+///   (default 60), further sign-ins of that user are refused without a bind until the window has passed. Directory
+///   checks still running count as attempts, so parallel sign-ins cannot all slip past the limit. Keep the attempts
+///   below the directory's lockout threshold. The throttle protects the directory account from repeated wrong
+///   passwords; it does not lock out a password known to be right, so others cannot keep a user out by sending wrong
+///   passwords for that user. The last password the directory accepted for the user (service accounts included) is
+///   not refused by the throttle: it is answered from the cache within its time to live, and checked by the directory
+///   after it. A wrong password never drops it; only the directory refusing that same password does. Pinot's own
+///   service account (`service.token.alias`) is checked locally and never reaches the caches or the throttle.
 /// Users are keyed by the lower-cased login name. Results of an unavailable directory are never cached. Thread-safe.
 final class LdapSignInCache {
   private final Clock _clock;
@@ -57,7 +65,11 @@ final class LdapSignInCache {
   private final long _windowMs;
   private final Map<String, Success> _successes;
   private final Map<String, Failures> _failures;
+  /// Directory checks running per user, counted as attempts by the throttle
+  private final Map<String, Integer> _running = new HashMap<>();
   private final SecureRandom _random = new SecureRandom();
+  /// Salt of [#flightKey], random per process
+  private final byte[] _flightSalt = salt();
 
   private static final class Success {
     final byte[] _salt;
@@ -129,51 +141,90 @@ final class LdapSignInCache {
 
   /// Whether the sign-in can be answered without the directory.
   synchronized Lookup lookup(String login, char[] password) {
+    return check(key(login), password);
+  }
+
+  /// As [#lookup], and when the directory is to be asked, counts the check as running until [#accepted],
+  /// [#refused] or [#ended] is called for it.
+  synchronized Lookup begin(String login, char[] password) {
     String key = key(login);
+    Lookup lookup = check(key, password);
+    if (lookup._verdict == Verdict.ASK) {
+      _running.merge(key, 1, Integer::sum);
+    }
+    return lookup;
+  }
+
+  private Lookup check(String key, char[] password) {
     long now = _clock.millis();
+    // The last password the directory accepted (also after its time to live, then for the throttle only)
+    boolean knownGood = false;
     Success success = _successes.get(key);
-    if (success != null) {
-      if (success._validUntilMs > now && MessageDigest.isEqual(success._digest, digest(success._salt, password))) {
+    if (success != null && MessageDigest.isEqual(success._digest, digest(success._salt, password))) {
+      if (success._validUntilMs > now) {
         return new Lookup(Verdict.CACHED, success._user);
       }
-      if (success._validUntilMs <= now) {
-        _successes.remove(key);
-      }
+      knownGood = true;
     }
     Failures failures = _failures.get(key);
-    if (failures != null) {
-      if (failures._lastUntilMs > now && MessageDigest.isEqual(failures._lastDigest,
-          digest(failures._lastSalt, password))) {
-        return new Lookup(Verdict.REPEATED_FAILURE, null);
+    if (failures != null && failures._lastUntilMs > now && MessageDigest.isEqual(failures._lastDigest,
+        digest(failures._lastSalt, password))) {
+      return new Lookup(Verdict.REPEATED_FAILURE, null);
+    }
+    if (!knownGood) {
+      int attempts = _running.getOrDefault(key, 0);
+      if (failures != null) {
+        expire(failures, now);
+        attempts += failures._times.size();
       }
-      expire(failures, now);
-      if (failures._times.size() >= _maxAttempts) {
+      if (attempts >= _maxAttempts) {
         return new Lookup(Verdict.THROTTLED, null);
       }
     }
     return new Lookup(Verdict.ASK, null);
   }
 
-  /// The directory accepted the password.
+  /// The directory accepted the password (ends the check counted by [#begin]).
   synchronized void accepted(String login, char[] password, LdapDirectory.User user, boolean serviceAccount) {
     String key = key(login);
+    end(key);
     byte[] salt = salt();
     _successes.put(key, new Success(salt, digest(salt, password), user,
         _clock.millis() + (serviceAccount ? _serviceTtlMs : _ttlMs)));
     _failures.remove(key);
   }
 
-  /// The directory refused the password.
+  /// The directory refused the password (ends the check counted by [#begin]).
   synchronized void refused(String login, char[] password) {
     String key = key(login);
+    end(key);
     long now = _clock.millis();
-    _successes.remove(key);
+    // A wrong password does not drop the password the directory accepted before; only that password refused does
+    // (changed in the directory)
+    Success success = _successes.get(key);
+    if (success != null && MessageDigest.isEqual(success._digest, digest(success._salt, password))) {
+      _successes.remove(key);
+    }
     Failures failures = _failures.computeIfAbsent(key, k -> new Failures());
     expire(failures, now);
     failures._times.addLast(now);
     failures._lastSalt = salt();
     failures._lastDigest = digest(failures._lastSalt, password);
     failures._lastUntilMs = now + _failureTtlMs;
+  }
+
+  /// The check counted by [#begin] ended without a verdict on the password (directory unavailable, other error).
+  synchronized void ended(String login) {
+    end(key(login));
+  }
+
+  private void end(String key) {
+    _running.computeIfPresent(key, (k, count) -> count > 1 ? count - 1 : null);
+  }
+
+  /// Identifies a sign-in attempt (user and password) without keeping the password: equal attempts have equal keys.
+  String flightKey(String login, char[] password) {
+    return key(login) + ":" + Base64.getEncoder().encodeToString(digest(_flightSalt, password));
   }
 
   private void expire(Failures failures, long now) {
