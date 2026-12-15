@@ -538,7 +538,7 @@ org.scala-lang:scala-library:2.12.20
 org.scala-lang:scala-reflect:2.12.20
 org.slf4j:jcl-over-slf4j:2.0.17
 org.webjars:swagger-ui:5.32.0
-org.xerial.snappy:snappy-java:1.1.10.8
+org.xerial.snappy:snappy-java:1.1.10.12
 org.yaml:snakeyaml:2.6
 software.amazon.awssdk:annotations:2.42.11
 software.amazon.awssdk:apache-client:2.42.11
