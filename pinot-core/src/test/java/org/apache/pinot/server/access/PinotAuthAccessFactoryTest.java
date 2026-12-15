@@ -20,11 +20,16 @@ package org.apache.pinot.server.access;
 
 import java.util.Map;
 import javax.ws.rs.NotAuthorizedException;
+import javax.ws.rs.core.HttpHeaders;
+import javax.ws.rs.core.MultivaluedHashMap;
+import javax.ws.rs.core.MultivaluedMap;
 import org.apache.pinot.core.auth.authz.TestAuth;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
@@ -32,19 +37,32 @@ import static org.testng.Assert.expectThrows;
 
 
 /// [PinotAuthAccessFactory] on the server and Minion: 401 with the method's challenge, admin API needs cluster ADMIN,
-/// data access needs READ on the table.
+/// data access needs READ on the table and is refused where row filters apply.
 public class PinotAuthAccessFactoryTest {
 
   @BeforeMethod
   public void reset() {
     TestAuth.Authorizer.ALLOWED.clear();
     TestAuth.Authorizer.SEEN.clear();
+    TestAuth.Authorizer.ROW_FILTERS.clear();
   }
 
   private static AccessControl accessControl() {
+    return accessControl(TestAuth.settings());
+  }
+
+  private static AccessControl accessControl(Map<String, Object> settings) {
     PinotAuthAccessFactory factory = new PinotAuthAccessFactory();
-    factory.init(new PinotConfiguration(TestAuth.settings()));
+    factory.init(new PinotConfiguration(settings));
     return factory.create();
+  }
+
+  private static HttpRequesterIdentity httpBearer(String token) {
+    MultivaluedMap<String, String> headers = new MultivaluedHashMap<>();
+    headers.putSingle("Authorization", "Bearer " + token);
+    HttpHeaders httpHeaders = mock(HttpHeaders.class);
+    when(httpHeaders.getRequestHeaders()).thenReturn(headers);
+    return new HttpRequesterIdentity(httpHeaders);
   }
 
   private static GrpcRequesterIdentity bearer(String token) {
@@ -66,11 +84,41 @@ public class PinotAuthAccessFactoryTest {
   public void testAdminAndDataAccess() {
     AccessControl accessControl = accessControl();
     TestAuth.Authorizer.ALLOWED.add("ops ADMIN on cluster");
-    TestAuth.Authorizer.ALLOWED.add("alice READ on default.orders");
+    TestAuth.Authorizer.ALLOWED.add("alice ServerDataAccess on default.orders");
     assertTrue(accessControl.authorizeAdminAccess(bearer("ops")).hasAccess());
     assertFalse(accessControl.authorizeAdminAccess(bearer("alice")).hasAccess());
     assertTrue(accessControl.hasDataAccess(bearer("alice"), "orders_REALTIME"));
     assertFalse(accessControl.hasDataAccess(bearer("alice"), "payments_OFFLINE"));
     assertTrue(accessControl.isAuthorizedChannel(null));
+  }
+
+  @Test
+  public void testDataAccessIsRefusedWhereRowFiltersApply() {
+    // The native authorizer, which decides on the permission whatever the action
+    Map<String, Object> settings = TestAuth.settings();
+    settings.remove("pinot.authz.native.authorizer.class");
+    settings.put("pinot.authz.mode", "native");
+    settings.put("pinot.authz.service.accounts", "svc-pinot");
+    settings.put("pinot.authz.native.rules", "filtered,all");
+    settings.put("pinot.authz.native.rule.filtered.users", "alice,svc-pinot");
+    settings.put("pinot.authz.native.rule.filtered.permissions", "READ");
+    settings.put("pinot.authz.native.rule.filtered.tables", "orders,customers");
+    settings.put("pinot.authz.native.rule.filtered.rowFilter.orders", "region = 'south'");
+    settings.put("pinot.authz.native.rule.all.users", "bob");
+    settings.put("pinot.authz.native.rule.all.permissions", "READ");
+    settings.put("pinot.authz.native.rule.all.tables", "*");
+    AccessControl accessControl = accessControl(settings);
+
+    // The server applies no row filters: a filtered user gets no segment download, valid-doc-id download (HTTP) or
+    // gRPC query of the table, although a rule grants READ on it
+    assertFalse(accessControl.hasDataAccess(httpBearer("alice"), "orders_OFFLINE"));
+    assertFalse(accessControl.hasDataAccess(bearer("alice"), "orders_REALTIME"));
+    assertTrue(accessControl.hasDataAccess(bearer("alice"), "customers_OFFLINE"), "no filter on that table");
+    assertTrue(accessControl.hasDataAccess(httpBearer("bob"), "orders_OFFLINE"), "unfiltered user");
+    assertTrue(accessControl.hasDataAccess(bearer("bob"), "orders_REALTIME"), "unfiltered user");
+    assertTrue(accessControl.hasDataAccess(bearer("svc-pinot"), "orders_OFFLINE"),
+        "service accounts are not filtered");
+    assertTrue(accessControl.hasDataAccess(httpBearer("svc-pinot"), "orders_REALTIME"),
+        "service accounts are not filtered");
   }
 }
