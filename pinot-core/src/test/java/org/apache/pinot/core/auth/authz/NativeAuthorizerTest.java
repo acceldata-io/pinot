@@ -103,6 +103,55 @@ public class NativeAuthorizerTest {
   }
 
   @Test
+  public void testGlobsDoNotCrossTheDatabaseSeparator() {
+    NativeAuthorizer authorizer = authorizer(
+        "rules", "prefix,single,dbs,every,excluded",
+        "rule.prefix.users", "alice",
+        "rule.prefix.permissions", "READ",
+        "rule.prefix.tables", "orders_*",
+        "rule.single.users", "bob",
+        "rule.single.permissions", "READ",
+        "rule.single.tables", "orders?eu",
+        "rule.dbs.users", "carol",
+        "rule.dbs.permissions", "READ",
+        "rule.dbs.tables", "fin.*,*.orders",
+        "rule.every.users", "dave",
+        "rule.every.permissions", "READ",
+        "rule.every.tables", "*",
+        "rule.excluded.users", "erin",
+        "rule.excluded.permissions", "READ",
+        "rule.excluded.tables", "*",
+        "rule.excluded.excludeTables", "secret_*");
+    PinotPrincipal alice = principal("alice");
+    assertTrue(allowed(authorizer, alice, TargetType.TABLE, "orders_eu_OFFLINE", Actions.Table.QUERY));
+    assertTrue(allowed(authorizer, alice, TargetType.TABLE, "default.orders_eu", Actions.Table.QUERY));
+    // orders_* names tables of the default database, not a database whose name starts with orders_
+    assertFalse(allowed(authorizer, alice, TargetType.TABLE, "orders_archive.salaries", Actions.Table.QUERY));
+    assertTrue(allowed(authorizer, principal("bob"), TargetType.TABLE, "orders_eu", Actions.Table.QUERY));
+    assertFalse(allowed(authorizer, principal("bob"), TargetType.TABLE, "orders.eu", Actions.Table.QUERY));
+
+    PinotPrincipal carol = principal("carol");
+    assertTrue(allowed(authorizer, carol, TargetType.TABLE, "fin.payments", Actions.Table.QUERY));
+    assertFalse(allowed(authorizer, carol, TargetType.TABLE, "finance.payments", Actions.Table.QUERY));
+    assertTrue(allowed(authorizer, carol, TargetType.TABLE, "sales.orders", Actions.Table.QUERY));
+    assertTrue(allowed(authorizer, carol, TargetType.TABLE, "orders", Actions.Table.QUERY));
+    assertFalse(allowed(authorizer, carol, TargetType.TABLE, "sales.orders_eu", Actions.Table.QUERY));
+    assertTrue(allowed(authorizer, carol, TargetType.DATABASE, "fin", Actions.Database.GET_DATABASE_QUOTA));
+
+    // A bare * is still every table of every database, and the cluster
+    PinotPrincipal dave = principal("dave");
+    assertTrue(allowed(authorizer, dave, TargetType.TABLE, "orders", Actions.Table.QUERY));
+    assertTrue(allowed(authorizer, dave, TargetType.TABLE, "orders_archive.salaries", Actions.Table.QUERY));
+    assertTrue(allowed(authorizer, dave, TargetType.DATABASE, "sales", Actions.Database.GET_DATABASE_QUOTA));
+    assertTrue(allowed(authorizer, dave, TargetType.CLUSTER, null, Actions.Cluster.GET_TABLE));
+
+    // Exclusions follow the same rule
+    PinotPrincipal erin = principal("erin");
+    assertFalse(allowed(authorizer, erin, TargetType.TABLE, "secret_salaries", Actions.Table.QUERY));
+    assertTrue(allowed(authorizer, erin, TargetType.TABLE, "secret_hr.salaries", Actions.Table.QUERY));
+  }
+
+  @Test
   public void testClusterAndDatabaseScope() {
     NativeAuthorizer authorizer = standardRules();
     // apache/pinot#14595: a principal limited to some tables gets nothing cluster-wide, not even reads

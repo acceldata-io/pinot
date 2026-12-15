@@ -61,7 +61,10 @@ import org.slf4j.LoggerFactory;
 /// - `users` / `groups`: who the rule is for (at least one); groups come from the authentication method.
 /// - `permissions`: `READ`, `CREATE`, `UPDATE`, `DELETE`, `ADMIN`, `ALL`.
 /// - `tables` (required) and `excludeTables`: table names or globs (`*`, `?`), matched against `<database>.<table>`
-///   and, for the default database, also against the plain table name.
+///   and, for the default database, also against the plain table name. `*` and `?` never match the dot between
+///   database and table: `orders_*` is the tables of the default database whose name starts with `orders_` (not
+///   `orders_archive.salaries`), `fin.*` is every table of the database `fin`, `*.orders` is the table `orders` of
+///   every database. A bare `*` is every table of every database.
 /// - A request that names no table is cluster-wide and needs a rule with `tables=*` and no `excludeTables`, so a
 ///   principal limited to some tables cannot reach cluster state (apache/pinot#14595). A database-level request needs
 ///   `*` or `<database>.*` without `excludeTables`.
@@ -192,12 +195,18 @@ public class NativeAuthorizer implements PinotAuthorizer {
         if (!VALID_TABLE_PATTERN.matcher(glob).matches()) {
           throw new IllegalArgumentException("Rule '" + rule + "': invalid table pattern '" + glob + "'");
         }
+        if (glob.equals(ALL_TABLES)) {
+          // A bare * is every table of every database
+          patterns.add(Pattern.compile(".*"));
+          continue;
+        }
+        // Otherwise * and ? stay within the database or the table name: they never match the dot between them
         StringBuilder regex = new StringBuilder();
         for (char c : glob.toCharArray()) {
           if (c == '*') {
-            regex.append(".*");
+            regex.append("[^.]*");
           } else if (c == '?') {
-            regex.append('.');
+            regex.append("[^.]");
           } else {
             regex.append(Pattern.quote(String.valueOf(c)));
           }
