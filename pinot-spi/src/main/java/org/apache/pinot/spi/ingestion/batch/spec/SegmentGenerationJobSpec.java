@@ -18,9 +18,12 @@
  */
 package org.apache.pinot.spi.ingestion.batch.spec;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.Serializable;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.apache.pinot.spi.utils.JsonUtils;
 
@@ -30,6 +33,8 @@ import org.apache.pinot.spi.utils.JsonUtils;
  *
  */
 public class SegmentGenerationJobSpec implements Serializable {
+  private static final String MASKED_VALUE = "*****";
+  private static final List<String> SECRET_KEY_WORDS = List.of("secret", "password", "token", "credential", "key");
 
   /**
    * Execution framework which this job will be running.
@@ -340,11 +345,43 @@ public class SegmentGenerationJobSpec implements Serializable {
     _createMetadataTarGz = createMetadataTarGz;
   }
 
+  /**
+   * Returns the spec as JSON.
+   *
+   * @param removeSensitiveKeys whether to leave out {@code authToken} and mask the secret values of
+   *     {@code authConfig} (see {@link #isSecretAuthConfigKey(String)}), e.g. for logging
+   */
   public String toJSONString(boolean removeSensitiveKeys) {
     ObjectNode jsonNode = (ObjectNode) JsonUtils.objectToJsonNode(this);
     if (removeSensitiveKeys) {
       jsonNode.remove("authToken"); //Removing auth token as it is a sensitive key
+      JsonNode authConfig = jsonNode.get("authConfig");
+      if (authConfig instanceof ObjectNode) {
+        ObjectNode authConfigNode = (ObjectNode) authConfig;
+        List<String> keys = new ArrayList<>();
+        authConfigNode.fieldNames().forEachRemaining(keys::add);
+        for (String key : keys) {
+          if (isSecretAuthConfigKey(key)) {
+            authConfigNode.put(key, MASKED_VALUE);
+          }
+        }
+      }
     }
     return jsonNode.toPrettyString();
+  }
+
+  /**
+   * Whether an {@code authConfig} key holds a secret: its last dot-separated part contains secret, password, token,
+   * credential or key (case-insensitive), e.g. {@code client.secret} or {@code static.token}, but not
+   * {@code token.url}, {@code client.id} or {@code provider.class}.
+   */
+  static boolean isSecretAuthConfigKey(String key) {
+    String name = key.substring(key.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
+    for (String word : SECRET_KEY_WORDS) {
+      if (name.contains(word)) {
+        return true;
+      }
+    }
+    return false;
   }
 }

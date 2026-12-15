@@ -73,7 +73,8 @@ public class HadoopSegmentCreationMapper extends Mapper<LongWritable, Text, Long
     Yaml yaml = new Yaml();
     String segmentGenerationJobSpecStr = _jobConf.get(HadoopSegmentGenerationJobRunner.SEGMENT_GENERATION_JOB_SPEC);
     _spec = yaml.loadAs(segmentGenerationJobSpecStr, SegmentGenerationJobSpec.class);
-    LOGGER.info("Segment generation job spec : {}", segmentGenerationJobSpecStr);
+    // Logged without credentials: the spec in the job configuration holds them in clear text
+    LOGGER.info("Segment generation job spec : {}", _spec.toJSONString(true));
     _localTempDir = new File(FileUtils.getTempDirectory(), "pinot-" + UUID.randomUUID());
 
     File localPluginsTarFile = new File(PINOT_PLUGINS_TAR_GZ);
