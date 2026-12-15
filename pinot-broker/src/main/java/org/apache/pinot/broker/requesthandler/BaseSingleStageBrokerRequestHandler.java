@@ -555,6 +555,9 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
           pinotQuery.setQueryOptions(queryOptions);
           try {
             CalciteSqlParser.queryRewrite(pinotQuery, RlsFiltersRewriter.class);
+            if (serverPinotQuery != pinotQuery) {
+              applyRowFiltersToServerQuery(serverPinotQuery, rawTableName, rowFiltersKey, combinedFilters);
+            }
           } catch (Exception e) {
             LOGGER.error("Request {}: the row filters of table {} could not be applied; denying the query", requestId,
                 rawTableName, e);
@@ -1133,6 +1136,31 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     _queryOptimizer.optimize(serverPinotQuery, schema);
 
     return new CompileResult(pinotQuery, serverPinotQuery, schema, tableName, rawTableName, lookupTableNames);
+  }
+
+  /**
+   * Applies the row filters to the query sent to the servers when it is a different object from the broker-side
+   * query. That happens for gapfill queries: compilation strips the gapfill into a separate copy (the innermost
+   * query) that the servers run, and that copy is made before the row filters are known. Rewriting only the
+   * broker-side query would let the servers return rows the principal may not see.
+   *
+   * @throws IllegalStateException if the server query does not read the table the row filters belong to, so the
+   *     filters could not be applied to it. The caller denies the query in that case.
+   */
+  @VisibleForTesting
+  static void applyRowFiltersToServerQuery(PinotQuery serverPinotQuery, String rawTableName, String rowFiltersKey,
+      String combinedFilters) {
+    DataSource dataSource = serverPinotQuery.getDataSource();
+    String serverRawTableName =
+        dataSource != null ? TableNameBuilder.extractRawTableName(dataSource.getTableName()) : null;
+    if (!rawTableName.equals(serverRawTableName)) {
+      throw new IllegalStateException(
+          "The query sent to the servers reads table " + serverRawTableName + " instead of " + rawTableName
+              + ", so its row filters cannot be applied");
+    }
+    // The stripped copy may share the query options map of the broker-side query, or have none of its own
+    serverPinotQuery.putToQueryOptions(rowFiltersKey, combinedFilters);
+    CalciteSqlParser.queryRewrite(serverPinotQuery, RlsFiltersRewriter.class);
   }
 
   private void throwAccessDeniedError(long requestId, String query, RequestContext requestContext, String tableName,
