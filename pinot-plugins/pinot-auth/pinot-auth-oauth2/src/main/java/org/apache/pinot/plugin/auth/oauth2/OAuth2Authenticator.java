@@ -32,7 +32,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import javax.annotation.Nullable;
@@ -62,7 +64,10 @@ import org.apache.pinot.spi.plugin.PluginManager;
 ///
 /// Every handler runs guarded (see [GuardedHandler]): a failure or a timeout (`timeout.ms`, default 5000) rejects the
 /// token, it never lets it through; accepted results are cached for `cache.ttl.seconds` (default 60 for `jwt`,
-/// `google` and `java`; never beyond the token's expiry; `introspection` and `http` handlers cache themselves). A JWT
+/// `google` and `java`; never beyond the token's expiry; `introspection` and `http` handlers cache themselves).
+/// Handlers that do not run inline share a bounded pool of `handler.threads.max` threads (default the larger of 16 and
+/// 4 per processor): when every thread is busy (e.g. a provider that stops answering), further calls are refused at
+/// once as "Identity provider unavailable" (401, counted as `unavailable`) instead of starting more threads. A JWT
 /// cannot be revoked before it expires, so caching its accepted signature check changes nothing but the cost; the
 /// only difference is that a signing key removed from the provider's key set is still honoured for up to the cache
 /// time. `jwt` and `google` handlers run on the caller's thread (local checks).
@@ -71,6 +76,8 @@ import org.apache.pinot.spi.plugin.PluginManager;
 /// - `token.schemes`: comma-separated `Authorization` schemes accepted in addition to `Bearer`, for clients of an
 ///   in-house identity provider that send its own scheme (e.g. `O-Bearer <token>`); the token after any accepted
 ///   scheme is routed like a bearer token. `Bearer` is always accepted: Pinot's own calls between its roles use it
+/// - `handler.threads.max`: maximum threads running handler calls that do not run inline, for all handlers together
+///   (default max(16, 4 x processors)); calls beyond it are refused, not queued
 /// - `handlers`: comma-separated handler names, in order; `max.token.bytes`; `handlers.dir`: directory of custom
 ///   handler jars (default `auth-handlers` next to the first plugins directory, e.g. `<Pinot home>/auth-handlers`;
 ///   never inside a plugins directory, whose jars Pinot puts on its own classpath)
@@ -90,6 +97,7 @@ import org.apache.pinot.spi.plugin.PluginManager;
 public class OAuth2Authenticator implements PinotAuthenticator {
   public static final int DEFAULT_MAX_TOKEN_BYTES = 16 * 1024;
   public static final String HANDLERS_DIR_NAME = "auth-handlers";
+  static final String HANDLER_THREADS_MAX = "handler.threads.max";
   static final String TYPE_JAVA = "java";
 
   private final Map<String, GuardedHandler> _handlersByIssuer = new LinkedHashMap<>();
@@ -144,12 +152,18 @@ public class OAuth2Authenticator implements PinotAuthenticator {
     }
     _schemes = Collections.unmodifiableSet(schemes);
     _challenge = AuthenticationException.challengeFor(AuthMethod.OAUTH2) + ", error=\"invalid_token\"";
+    int maxThreads = config.getProperty(HANDLER_THREADS_MAX, defaultMaxHandlerThreads());
+    if (maxThreads < 1) {
+      throw new IllegalArgumentException("pinot.auth.oauth2." + HANDLER_THREADS_MAX + " must be at least 1");
+    }
     AtomicInteger threadIds = new AtomicInteger();
-    _executor = Executors.newCachedThreadPool(runnable -> {
+    // No queue: a call either gets a thread now or is refused, so a provider that stops answering cannot make the
+    // process start a thread per request
+    _executor = new ThreadPoolExecutor(0, maxThreads, 60L, TimeUnit.SECONDS, new SynchronousQueue<>(), runnable -> {
       Thread thread = new Thread(runnable, "oauth2-token-handler-" + threadIds.incrementAndGet());
       thread.setDaemon(true);
       return thread;
-    });
+    }, new ThreadPoolExecutor.AbortPolicy());
     String names = config.getProperty("handlers");
     if (names == null || JwtTokenHandler.csv(names).isEmpty()) {
       throw new IllegalArgumentException("pinot.auth.oauth2.handlers must name at least one token handler");
@@ -248,6 +262,10 @@ public class OAuth2Authenticator implements PinotAuthenticator {
       _issuerlessHandlers.add(new RoutedHandler(guarded,
           pattern == null || pattern.trim().isEmpty() ? null : Pattern.compile(pattern.trim())));
     }
+  }
+
+  static int defaultMaxHandlerThreads() {
+    return Math.max(16, 4 * Runtime.getRuntime().availableProcessors());
   }
 
   /// The default directory of custom handler jars: `auth-handlers` next to the first plugins directory
