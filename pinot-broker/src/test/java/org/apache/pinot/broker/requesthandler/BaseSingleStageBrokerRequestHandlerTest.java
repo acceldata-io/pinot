@@ -32,6 +32,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
 import org.apache.helix.model.InstanceConfig;
+import org.apache.pinot.broker.api.AccessControl;
+import org.apache.pinot.broker.broker.AccessControlFactory;
 import org.apache.pinot.broker.broker.AllowAllAccessControlFactory;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
 import org.apache.pinot.broker.routing.manager.BrokerRoutingManager;
@@ -40,12 +42,19 @@ import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.request.BrokerRequest;
 import org.apache.pinot.common.request.Expression;
 import org.apache.pinot.common.request.PinotQuery;
+import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.core.routing.RoutingTable;
 import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.core.routing.TableRouteInfo;
 import org.apache.pinot.core.transport.ServerInstance;
 import org.apache.pinot.spi.accounting.ThreadAccountantUtils;
+import org.apache.pinot.spi.auth.AuthorizationResult;
+import org.apache.pinot.spi.auth.BasicAuthorizationResultImpl;
+import org.apache.pinot.spi.auth.TableAuthorizationResult;
+import org.apache.pinot.spi.auth.TableRowColAccessResult;
+import org.apache.pinot.spi.auth.TableRowColAccessResultImpl;
+import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TenantConfig;
 import org.apache.pinot.spi.env.PinotConfiguration;
@@ -352,6 +361,153 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     Assert.assertEquals(extractLookupTableNames(
             "SELECT lookup('dimA', 'c', 'pk', col) FROM tbl WHERE lookup('dimB', 'c', 'pk', col) = 'x'"),
         Set.of("dimA", "dimB"));
+  }
+
+  private static final String RLS_TABLE = "myTable_OFFLINE";
+  private static final String RLS_ROW_FILTER = "lotId = 'L1'";
+
+  @Test
+  public void testRowFilterAppliedToServerQueryOfPlainQuery()
+      throws Exception {
+    PinotQuery serverQuery = runAndCaptureServerQuery("SELECT lotId FROM " + RLS_TABLE + " LIMIT 10");
+    assertHasRowFilter(serverQuery);
+  }
+
+  @Test
+  public void testRowFilterAppliedToServerQueryOfGapfillQuery()
+      throws Exception {
+    String query = "SELECT GapFill(DATETIMECONVERT(eventTime, '1:MILLISECONDS:EPOCH', "
+        + "    '1:MILLISECONDS:SIMPLE_DATE_FORMAT:yyyy-MM-dd HH:mm:ss.SSS', '1:HOURS'), "
+        + "    '1:MILLISECONDS:SIMPLE_DATE_FORMAT:yyyy-MM-dd HH:mm:ss.SSS', "
+        + "    '2021-11-07 4:00:00.000',  '2021-11-07 12:00:00.000', '1:HOURS',"
+        + "     FILL(isOccupied, 'FILL_PREVIOUS_VALUE'), TIMESERIESON(levelId, lotId)) AS time_col,"
+        + "     levelId, lotId, isOccupied "
+        + "FROM " + RLS_TABLE + " "
+        + "WHERE eventTime >= 1636257600000 AND eventTime <= 1636286400000 "
+        + "LIMIT 200 ";
+    assertHasRowFilter(runAndCaptureServerQuery(query));
+  }
+
+  @Test
+  public void testRowFilterAppliedToServerQueryOfGapfillSubquery()
+      throws Exception {
+    String query = "SELECT time_col, levelId, lotId, isOccupied FROM ("
+        + "  SELECT GapFill(DATETIMECONVERT(eventTime, '1:MILLISECONDS:EPOCH', "
+        + "    '1:MILLISECONDS:SIMPLE_DATE_FORMAT:yyyy-MM-dd HH:mm:ss.SSS', '1:HOURS'), "
+        + "    '1:MILLISECONDS:SIMPLE_DATE_FORMAT:yyyy-MM-dd HH:mm:ss.SSS', "
+        + "    '2021-11-07 4:00:00.000',  '2021-11-07 12:00:00.000', '1:HOURS',"
+        + "     FILL(isOccupied, 'FILL_PREVIOUS_VALUE'), TIMESERIESON(levelId, lotId)) AS time_col,"
+        + "     isOccupied, lotId, levelId"
+        + "  FROM " + RLS_TABLE + " "
+        + "  WHERE eventTime >= 1636257600000 AND eventTime <= 1636286400000 "
+        + "  LIMIT 200 "
+        + ") WHERE isOccupied = 1 LIMIT 200";
+    assertHasRowFilter(runAndCaptureServerQuery(query));
+  }
+
+  @Test
+  public void testApplyRowFiltersToServerQueryRefusesOtherTable() {
+    PinotQuery serverQuery = CalciteSqlParser.compileToPinotQuery("SELECT lotId FROM otherTable");
+    Assert.assertThrows(IllegalStateException.class,
+        () -> BaseSingleStageBrokerRequestHandler.applyRowFiltersToServerQuery(serverQuery, "myTable",
+            "rlsFilters-myTable", RLS_ROW_FILTER));
+    Assert.assertNull(serverQuery.getFilterExpression());
+  }
+
+  private static void assertHasRowFilter(PinotQuery serverQuery) {
+    Assert.assertNotNull(serverQuery, "The query was not sent to the servers");
+    Expression filter = serverQuery.getFilterExpression();
+    Assert.assertNotNull(filter, "The query sent to the servers has no filter");
+    String rowFilter = CalciteSqlParser.compileToExpression(RLS_ROW_FILTER).toString();
+    Assert.assertTrue(filter.toString().contains(rowFilter),
+        "The query sent to the servers does not carry the row filter: " + filter);
+  }
+
+  /// Access control that allows every table and returns {@link #RLS_ROW_FILTER} as the row filter of each table
+  private static AccessControlFactory rowFilteredAccessControlFactory() {
+    AccessControl accessControl = new AccessControl() {
+      @Override
+      public AuthorizationResult authorize(RequesterIdentity requesterIdentity, BrokerRequest brokerRequest) {
+        return BasicAuthorizationResultImpl.success();
+      }
+
+      @Override
+      public TableAuthorizationResult authorize(RequesterIdentity requesterIdentity, Set<String> tables) {
+        return TableAuthorizationResult.success();
+      }
+
+      @Override
+      public TableRowColAccessResult getRowColFilters(RequesterIdentity requesterIdentity, String table) {
+        return new TableRowColAccessResultImpl(List.of(RLS_ROW_FILTER));
+      }
+    };
+    return new AccessControlFactory() {
+      @Override
+      public AccessControl create() {
+        return accessControl;
+      }
+    };
+  }
+
+  private static BaseSingleStageBrokerRequestHandler newRowFilteredRequestHandler(TableCache tableCache,
+      QueryQuotaManager queryQuotaManager, AtomicReference<BrokerRequest> serverRequest) {
+    TableConfig tableCfg = mock(TableConfig.class);
+    when(tableCache.getActualTableName(anyString())).thenReturn(RLS_TABLE);
+    // No column name map: column names are taken as written, without a schema
+    when(tableCache.getColumnNameMap(anyString())).thenReturn(null);
+    when(tableCache.getExpressionOverrideMap(anyString())).thenReturn(null);
+    when(tableCfg.getTenantConfig()).thenReturn(new TenantConfig("tier_BROKER", "tier_SERVER", null));
+    when(tableCache.getTableConfig(RLS_TABLE)).thenReturn(tableCfg);
+    BrokerRoutingManager routingManager = mock(BrokerRoutingManager.class);
+    when(routingManager.routingExists(RLS_TABLE)).thenReturn(true);
+    when(routingManager.getQueryTimeoutMs(RLS_TABLE)).thenReturn(10000L);
+    RoutingTable rt = mock(RoutingTable.class);
+    InstanceConfig serverConfig = new InstanceConfig("Server_localhost_9000");
+    serverConfig.setHostName("localhost");
+    serverConfig.setPort("9000");
+    when(rt.getServerInstanceToSegmentsMap()).thenReturn(Map.of(new ServerInstance(serverConfig),
+        new SegmentsToQuery(List.of("segment01"), List.of())));
+    when(routingManager.getRoutingTable(any(), Mockito.anyLong())).thenReturn(rt);
+    when(queryQuotaManager.acquire(anyString())).thenReturn(true);
+    when(queryQuotaManager.acquireDatabase(anyString())).thenReturn(true);
+    when(queryQuotaManager.acquireApplication(anyString())).thenReturn(true);
+    BrokerMetrics.register(mock(BrokerMetrics.class));
+    PinotConfiguration config = new PinotConfiguration();
+    config.setProperty(Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH, true);
+    BrokerQueryEventListenerFactory.init(config);
+    return new BaseSingleStageBrokerRequestHandler(config, "testBrokerId", new BrokerRequestIdGenerator(),
+        routingManager, rowFilteredAccessControlFactory(), queryQuotaManager, tableCache,
+        ThreadAccountantUtils.getNoOpAccountant(), null) {
+      @Override
+      public void start() {
+      }
+
+      @Override
+      public void shutDown() {
+      }
+
+      @Override
+      protected BrokerResponseNative processBrokerRequest(long requestId, BrokerRequest originalBrokerRequest,
+          BrokerRequest serverBrokerRequest, TableRouteInfo route, long timeoutMs, ServerStats serverStats,
+          RequestContext requestContext) {
+        BrokerRequest sent = route.getOfflineBrokerRequest() != null ? route.getOfflineBrokerRequest()
+            : serverBrokerRequest;
+        serverRequest.set(sent);
+        return BrokerResponseNative.empty();
+      }
+    };
+  }
+
+  /// Runs the query as a row-filtered principal and returns the query that would be sent to the servers
+  private static PinotQuery runAndCaptureServerQuery(String query)
+      throws Exception {
+    AtomicReference<BrokerRequest> serverRequest = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler requestHandler =
+        newRowFilteredRequestHandler(mock(TableCache.class), mock(QueryQuotaManager.class), serverRequest);
+    BrokerResponse response = requestHandler.handleRequest(query);
+    BrokerRequest sent = serverRequest.get();
+    Assert.assertNotNull(sent, "The query was not sent to the servers: " + response.toJsonString());
+    return sent.getPinotQuery();
   }
 
   private static Set<String> extractLookupTableNames(String sql) {
