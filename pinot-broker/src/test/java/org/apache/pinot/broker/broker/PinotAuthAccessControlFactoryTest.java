@@ -165,6 +165,15 @@ public class PinotAuthAccessControlFactoryTest {
     assertTrue(accessControl.authorize(grpc("Bearer alice")).hasAccess());
   }
 
+  /// The principal name recorded with stored cursor results is the authenticated user
+  @Test
+  public void testPrincipalName() {
+    AccessControl accessControl = accessControl();
+    assertEquals(accessControl.getPrincipalName(http("Bearer alice")), "alice");
+    assertEquals(accessControl.getPrincipalName(grpc("Bearer bob")), "bob");
+    expectThrows(NotAuthorizedException.class, () -> accessControl.getPrincipalName(http("Bearer bad")));
+  }
+
   @Test
   public void testRowFiltersFromNativeRules() {
     Map<String, Object> settings = TestAuth.settings();

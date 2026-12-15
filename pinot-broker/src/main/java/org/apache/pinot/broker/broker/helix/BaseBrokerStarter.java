@@ -504,7 +504,7 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
 
     _brokerRequestHandler =
         new BrokerRequestHandlerDelegate(singleStageBrokerRequestHandler, multiStageBrokerRequestHandler,
-            timeSeriesRequestHandler, _responseStore);
+            timeSeriesRequestHandler, _responseStore, _accessControlFactory);
     _brokerRequestHandler.start();
 
     String controllerUrl = _brokerConf.getProperty(Broker.CONTROLLER_URL);

@@ -19,6 +19,7 @@
 package org.apache.pinot.broker.api;
 
 import java.util.Set;
+import javax.annotation.Nullable;
 import org.apache.pinot.common.request.BrokerRequest;
 import org.apache.pinot.core.auth.FineGrainedAccessControl;
 import org.apache.pinot.spi.annotations.InterfaceAudience;
@@ -132,5 +133,19 @@ public interface AccessControl extends FineGrainedAccessControl {
    */
   default TableRowColAccessResult getRowColFilters(RequesterIdentity requesterIdentity, String table) {
     return TableRowColAccessResultImpl.unrestricted();
+  }
+
+  /**
+   * Returns the name of the authenticated principal behind the requester identity. The broker records it with the
+   * results of a cursor query so that only the same principal can read them later.
+   * By default principals are not identified by name ({@code null}): stored results are then protected by table
+   * authorization only.
+   *
+   * @param requesterIdentity requester identity
+   * @return the principal name, or {@code null} if this access control does not identify principals by name
+   */
+  @Nullable
+  default String getPrincipalName(RequesterIdentity requesterIdentity) {
+    return null;
   }
 }
