@@ -210,6 +210,86 @@ public class OAuthAuthProviderTest {
     assertTrue(cache.get().startsWith("t"));
   }
 
+  /// A token endpoint returning tokens without a usable lifetime must not be called in a loop: at most one refresh per
+  /// minimum interval, in the background and on demand.
+  @Test
+  public void testTokensWithoutLifetimeAreNotRefreshedInALoop() {
+    TestClock clock = new TestClock();
+    AtomicInteger fetches = new AtomicInteger();
+    for (long lifetimeSeconds : new long[]{0, -5, 1}) {
+      fetches.set(0);
+      OAuthTokenSource source = new OAuthTokenSource() {
+        @Override
+        public void init(HandlerContext context) {
+        }
+
+        @Override
+        public AccessToken fetch() {
+          return new AccessToken("t" + fetches.incrementAndGet(), clock.instant().plusSeconds(lifetimeSeconds));
+        }
+      };
+      List<Runnable> tasks = new CopyOnWriteArrayList<>();
+      List<Long> delays = new CopyOnWriteArrayList<>();
+      CachingTokenSource cache = new CachingTokenSource("test", source, clock, 1, (task, delayMs) -> {
+        tasks.add(task);
+        delays.add(delayMs);
+        return CompletableFuture.completedFuture(null);
+      });
+      cache.start();
+      tasks.get(tasks.size() - 1).run();
+      assertEquals(fetches.get(), 1);
+      long minMs = CachingTokenSource.MIN_REFRESH_INTERVAL.toMillis();
+      assertEquals(delays.get(delays.size() - 1).longValue(), minMs, "lifetime " + lifetimeSeconds);
+      // Callers within the interval use the token instead of fetching each time
+      for (int i = 0; i < 20; i++) {
+        assertEquals(cache.get(), "t1");
+      }
+      clock.advance(minMs / 1000 - 1);
+      assertEquals(cache.get(), "t1");
+      assertEquals(fetches.get(), 1);
+      // One refresh per interval
+      clock.advance(1);
+      assertEquals(cache.get(), "t2");
+      assertEquals(cache.get(), "t2");
+      assertEquals(fetches.get(), 2);
+      assertEquals(delays.get(delays.size() - 1).longValue(), minMs);
+      cache.close();
+    }
+  }
+
+  @Test
+  public void testShortLivedTokensAreNeverUsedAfterExpiry() {
+    // A provider issuing 10 s tokens (a batch job's service token, for instance): refreshed at 80 % of the lifetime,
+    // not held for the minimum refresh interval of tokens without a usable lifetime
+    TestClock clock = new TestClock();
+    AtomicInteger fetches = new AtomicInteger();
+    OAuthTokenSource source = new OAuthTokenSource() {
+      @Override
+      public void init(HandlerContext context) {
+      }
+
+      @Override
+      public AccessToken fetch() {
+        return new AccessToken("t" + fetches.incrementAndGet(), clock.instant().plusSeconds(10));
+      }
+    };
+    List<Long> delays = new CopyOnWriteArrayList<>();
+    CachingTokenSource cache = new CachingTokenSource("test", source, clock, 1, (task, delayMs) -> {
+      delays.add(delayMs);
+      return CompletableFuture.completedFuture(null);
+    });
+    assertEquals(cache.get(), "t1");
+    assertEquals(delays.get(delays.size() - 1).longValue(), 8000L, "background refresh at 80 % of 10 s");
+    clock.advance(7);
+    assertEquals(cache.get(), "t1");
+    clock.advance(1);
+    assertEquals(cache.get(), "t2", "refreshed at 8 s, before the token expires at 10 s");
+    clock.advance(9);
+    assertEquals(cache.get(), "t3", "a token is never handed out after its expiry");
+    assertEquals(fetches.get(), 3);
+    cache.close();
+  }
+
   @Test
   public void testRejectedTokenIsReplaced() {
     TestClock clock = new TestClock();

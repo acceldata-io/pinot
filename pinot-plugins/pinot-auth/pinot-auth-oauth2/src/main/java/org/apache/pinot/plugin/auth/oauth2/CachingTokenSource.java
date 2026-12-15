@@ -38,6 +38,13 @@ import org.slf4j.LoggerFactory;
 /// With a [RefreshScheduler] ([#start()]), the token is also fetched when the process starts and refreshed ahead of
 /// expiry in the background, so a process that makes no calls for a while (or has made none since it started) still
 /// holds a valid token when the token endpoint goes down. Without one, tokens are fetched on demand only.
+///
+/// A token whose lifetime is shorter than [#SHORTEST_USABLE_LIFETIME] (zero or negative included, e.g.
+/// `expires_in: 0`, or a clock far off) is refreshed no sooner than [#MIN_REFRESH_INTERVAL] after it was fetched:
+/// refreshing at 80 % of such a lifetime would call the token endpoint in a tight loop, from the background refresh and
+/// on every call. Such a token is kept and used until then (a warning is logged once), even past its expiry; a peer
+/// that rejects it makes the next call fetch a new one ([#invalidate()]). Any other token is refreshed at 80 % of its
+/// lifetime, so it is never used after it expires, however short its lifetime.
 /// Thread-safe.
 final class CachingTokenSource {
   /// Runs a refresh after a delay; the returned future cancels it.
@@ -54,6 +61,11 @@ final class CachingTokenSource {
   /// Back-off of background refreshes after a failure: doubles from the first value up to the second.
   static final Duration BACKGROUND_RETRY_MIN = Duration.ofSeconds(1);
   static final Duration BACKGROUND_RETRY_MAX = Duration.ofSeconds(30);
+  /// Shortest time between a fetch and the next refresh, for a token whose lifetime is too short to be refreshed at
+  /// 80 % of it ([#SHORTEST_USABLE_LIFETIME]).
+  static final Duration MIN_REFRESH_INTERVAL = Duration.ofSeconds(30);
+  /// Tokens with a shorter lifetime are refreshed every [#MIN_REFRESH_INTERVAL] instead of at 80 % of their lifetime.
+  static final Duration SHORTEST_USABLE_LIFETIME = Duration.ofSeconds(2);
 
   private final String _name;
   private final OAuthTokenSource _source;
@@ -71,6 +83,7 @@ final class CachingTokenSource {
   private Future<?> _nextRefresh;
   private Duration _backgroundRetry = BACKGROUND_RETRY_MIN;
   private boolean _closed;
+  private final AtomicBoolean _warnedShortLifetime = new AtomicBoolean();
 
   CachingTokenSource(String name, OAuthTokenSource source, Clock clock, long initialBackoffMs) {
     this(name, source, clock, initialBackoffMs, null);
@@ -168,7 +181,20 @@ final class CachingTokenSource {
 
   private void store(AccessToken fresh, Instant fetchedAt) {
     Duration lifetime = Duration.between(fetchedAt, fresh.getExpiresAt());
-    _refreshAt = fetchedAt.plusMillis((long) (Math.max(0, lifetime.toMillis()) * REFRESH_AT));
+    Instant refreshAt;
+    if (lifetime.compareTo(SHORTEST_USABLE_LIFETIME) < 0) {
+      // Too short (or no) lifetime: refreshing at 80 % of it would call the token endpoint in a loop
+      if (_warnedShortLifetime.compareAndSet(false, true)) {
+        LOGGER.warn("Token source {}: the token endpoint returned a token with a lifetime of {} ms (expires at {}); "
+            + "using it and refreshing at most every {} s. Check the provider's token lifetime and this host's clock",
+            _name, lifetime.toMillis(), fresh.getExpiresAt(), MIN_REFRESH_INTERVAL.getSeconds());
+      }
+      refreshAt = fetchedAt.plus(MIN_REFRESH_INTERVAL);
+    } else {
+      // Before expiry, however short the lifetime: a token must not be used after it expires
+      refreshAt = fetchedAt.plusMillis((long) (lifetime.toMillis() * REFRESH_AT));
+    }
+    _refreshAt = refreshAt;
     _fetchedAt = fetchedAt;
     _token = fresh;
     AuthMetrics.mark("oauth2.outbound." + _name + ".refreshes");
