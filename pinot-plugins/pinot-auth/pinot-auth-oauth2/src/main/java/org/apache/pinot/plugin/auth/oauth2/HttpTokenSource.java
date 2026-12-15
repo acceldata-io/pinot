@@ -43,7 +43,8 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 /// `request.content.type`, placeholders `${client.id}`, `${now.epochSeconds}`, `${now.epochMillis}`,
 /// `${secret:<alias>}`. The answer must be 2xx JSON; `map.token` (JsonPath, required), and the lifetime from
 /// `map.expiresIn` (seconds) or `map.expiresAt` with `map.expiresAt.format` (`epochSeconds`, `epochMillis`,
-/// `iso8601`), else `default.ttl.seconds` (300). Thread-safe after [#init].
+/// `iso8601`), else `default.ttl.seconds` (300). `request.url` must be https unless `allow.insecure=true` (default
+/// false; plain http for a test token endpoint only, logged as a warning at start). Thread-safe after [#init].
 public class HttpTokenSource implements OAuthTokenSource {
   public static final String TYPE = "http";
   private static final Configuration JSON_PATH =

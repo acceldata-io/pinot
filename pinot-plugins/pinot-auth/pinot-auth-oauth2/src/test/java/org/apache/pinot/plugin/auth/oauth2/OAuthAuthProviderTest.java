@@ -326,6 +326,8 @@ public class OAuthAuthProviderTest {
     config.put(prefix + ".client.id", "pinot-service");
     config.put(prefix + ".client.secret", "s3cret");
     config.put(prefix + ".scope", "pinot.internal");
+    // The mock token endpoint is plain http
+    config.put(prefix + ".allow.insecure", "true");
     return config;
   }
 
@@ -381,6 +383,7 @@ public class OAuthAuthProviderTest {
     config.put("task.auth.source", "google_service_account");
     config.put("task.auth.credentials.file", keyFile.getAbsolutePath());
     config.put("task.auth.target.audience", "pinot-client");
+    config.put("task.auth.allow.insecure", "true");
     AuthProvider provider = AuthProviderUtils.extractAuthProvider(new PinotConfiguration(config), "task.auth");
     assertTrue(provider.getTaskToken().startsWith("Bearer eyJhbGciOiJSUzI1NiJ9."));
     // The assertion is a JWT signed with the service account key, for the token endpoint, with the target audience
@@ -406,6 +409,7 @@ public class OAuthAuthProviderTest {
     config.put("pinot.server.segment.uploader.auth.request.body", "{\"clientId\":\"${client.id}\"}");
     config.put("pinot.server.segment.uploader.auth.map.token", "$.data.jwt");
     config.put("pinot.server.segment.uploader.auth.map.expiresIn", "$.data.ttl");
+    config.put("pinot.server.segment.uploader.auth.allow.insecure", "true");
     AuthProvider provider = AuthProviderUtils.extractAuthProvider(new PinotConfiguration(config),
         "pinot.server.segment.uploader.auth");
     assertEquals(provider.getTaskToken(), "Bearer custom-1");
@@ -421,6 +425,7 @@ public class OAuthAuthProviderTest {
     settings.put("issuer", _base + "/realms/test");
     settings.put("client.id", "pinot-service");
     settings.put("client.secret", "s3cret");
+    settings.put("allow.insecure", "true");
     assertEquals(ServiceTokens.fetch(settings), "tok-1");
     // One token per call: nothing cached or refreshed in the calling process
     assertEquals(ServiceTokens.fetch(settings), "tok-2");
@@ -434,6 +439,7 @@ public class OAuthAuthProviderTest {
     http.put("request.header.key", "X-Api-Key: ${secret:client.secret}");
     http.put("request.body", "{\"clientId\":\"${client.id}\"}");
     http.put("map.token", "$.data.jwt");
+    http.put("allow.insecure", "true");
     assertEquals(ServiceTokens.fetch(http), "custom-3");
     assertEquals(_requests.get(2)[0], "k3y");
 

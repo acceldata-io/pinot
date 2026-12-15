@@ -34,7 +34,9 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 /// Tokens for Pinot's own calls by the OAuth 2.0 client credentials grant (RFC 6749 section 4.4).
 ///
 /// Settings:
-/// - `token.url`, or `issuer` to read `token_endpoint` from `<issuer>/.well-known/openid-configuration`
+/// - `token.url`, or `issuer` to read `token_endpoint` from `<issuer>/.well-known/openid-configuration`; https only
+///   (the client secret is sent there), unless `allow.insecure=true` (default false; plain http for a test token
+///   endpoint only, logged as a warning at start)
 /// - `client.id` (required); the client secret comes from the secret resolver under `client.secret.alias` (default
 ///   `client.secret`)
 /// - `client.auth` = `basic` (default, HTTP Basic) or `post` (form fields)
@@ -57,6 +59,7 @@ public class ClientCredentialsTokenSource implements OAuthTokenSource {
   private Map<String, String> _extraForm;
   private String _tokenField;
   private long _defaultTtlSeconds;
+  private boolean _allowInsecure;
 
   @Override
   public void init(HandlerContext context) {
@@ -82,7 +85,11 @@ public class ClientCredentialsTokenSource implements OAuthTokenSource {
     }
     _tokenField = config.getProperty("token.field", "access_token").trim();
     _defaultTtlSeconds = config.getProperty("default.ttl.seconds", 300L);
+    _allowInsecure = ProviderHttp.allowInsecure(config);
     String tokenUrl = trimToNull(config.getProperty("token.url"));
+    if (tokenUrl != null) {
+      ProviderHttp.requireHttps("Token source " + _name, "token.url", tokenUrl, _allowInsecure);
+    }
     _tokenUrl = tokenUrl != null ? tokenUrl : discover(trimToNull(config.getProperty("issuer")));
   }
 
@@ -129,13 +136,18 @@ public class ClientCredentialsTokenSource implements OAuthTokenSource {
       throw new IllegalArgumentException("Token source " + _name + ": set token.url or issuer");
     }
     String base = issuer.endsWith("/") ? issuer.substring(0, issuer.length() - 1) : issuer;
+    String discoveryUrl = base + "/.well-known/openid-configuration";
+    ProviderHttp.requireHttps("Token source " + _name, "issuer (OpenID Connect discovery)", discoveryUrl,
+        _allowInsecure);
     try {
-      ProviderHttp.Answer answer = _http.get(base + "/.well-known/openid-configuration", Collections.emptyMap());
+      ProviderHttp.Answer answer = _http.get(discoveryUrl, Collections.emptyMap());
       Object endpoint = answer.isOk() ? JSONObjectUtils.parse(answer._body).get("token_endpoint") : null;
       if (!(endpoint instanceof String)) {
         throw new IllegalStateException("Token source " + _name + ": no token_endpoint in the discovery document of '"
             + issuer + "'");
       }
+      ProviderHttp.requireHttps("Token source " + _name, "token_endpoint of the discovery document",
+          (String) endpoint, _allowInsecure);
       return (String) endpoint;
     } catch (IOException | ParseException e) {
       throw new IllegalStateException("Token source " + _name + ": cannot load the discovery document of '" + issuer

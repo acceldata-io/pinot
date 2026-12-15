@@ -52,6 +52,9 @@ import org.slf4j.LoggerFactory;
 ///
 /// Settings (under `pinot.auth.oauth2.handler.<name>.`):
 /// - `introspection.url`, or `issuer` to read `introspection_endpoint` from `<issuer>/.well-known/openid-configuration`
+///   Both must be https (the token and Pinot's client secret are sent there)
+/// - `allow.insecure` (default false): also allow plain http provider URLs, logged as a warning at start; for a test
+///   identity provider only
 /// - `issuer`: also routes JWT access tokens of this issuer here and, when the answer carries `iss`, must match it
 /// - `client.id` (required), `client.secret.alias` (required, credential-store alias), `client.auth` = `basic`
 ///   (default, HTTP Basic) or `post` (`client_id` / `client_secret` form fields)
@@ -79,6 +82,7 @@ final class IntrospectionTokenHandler implements OAuthTokenHandler {
   private String _userClaim;
   private String _groupsClaim;
   private TokenResultCache _cache;
+  private boolean _allowInsecure;
 
   @Override
   public void init(HandlerContext context) {
@@ -102,7 +106,11 @@ final class IntrospectionTokenHandler implements OAuthTokenHandler {
     _userClaim = config.getProperty("user.claim", "username").trim();
     _groupsClaim = config.getProperty("groups.claim", "groups").trim();
     _cache = new TokenResultCache(config);
+    _allowInsecure = ProviderHttp.allowInsecure(config);
     String url = trimToNull(config.getProperty("introspection.url"));
+    if (url != null) {
+      ProviderHttp.requireHttps("Handler " + _name, "introspection.url", url, _allowInsecure);
+    }
     _url = url != null ? url : discover();
     LOGGER.info("Introspection handler {} ready: endpoint={}, issuer={}, client={}", _name, _url, _issuer, _clientId);
   }
@@ -209,8 +217,10 @@ final class IntrospectionTokenHandler implements OAuthTokenHandler {
       throw new IllegalArgumentException("Handler " + _name + ": set introspection.url or issuer");
     }
     String base = _issuer.endsWith("/") ? _issuer.substring(0, _issuer.length() - 1) : _issuer;
+    String discoveryUrl = base + "/.well-known/openid-configuration";
+    ProviderHttp.requireHttps("Handler " + _name, "issuer (OpenID Connect discovery)", discoveryUrl, _allowInsecure);
     try {
-      ProviderHttp.Answer answer = _http.get(base + "/.well-known/openid-configuration", Collections.emptyMap());
+      ProviderHttp.Answer answer = _http.get(discoveryUrl, Collections.emptyMap());
       if (!answer.isOk()) {
         throw new IOException("discovery answered " + answer._status);
       }
@@ -218,6 +228,8 @@ final class IntrospectionTokenHandler implements OAuthTokenHandler {
       if (!(endpoint instanceof String)) {
         throw new IllegalStateException("Handler " + _name + ": discovery document has no introspection_endpoint");
       }
+      ProviderHttp.requireHttps("Handler " + _name, "introspection_endpoint of the discovery document",
+          (String) endpoint, _allowInsecure);
       return (String) endpoint;
     } catch (IOException | ParseException e) {
       throw new IllegalStateException("Handler " + _name + ": cannot load the discovery document of '" + _issuer

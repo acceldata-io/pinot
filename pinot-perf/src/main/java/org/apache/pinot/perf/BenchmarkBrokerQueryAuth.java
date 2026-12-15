@@ -97,6 +97,8 @@ public class BenchmarkBrokerQueryAuth {
     s.put("pinot.auth.oauth2.handler.bench.issuer", issuer);
     s.put("pinot.auth.oauth2.handler.bench.audiences", "pinot");
     s.put("pinot.auth.oauth2.handler.bench.jwks.url", issuer + "/certs");
+    // The benchmark's key server is plain http on the loopback interface
+    s.put("pinot.auth.oauth2.handler.bench.allow.insecure", "true");
     s.put("pinot.authz.mode", "native");
     s.put("pinot.authz.native.rules", "analysts");
     s.put("pinot.authz.native.rule.analysts.groups", "analysts");

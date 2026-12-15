@@ -141,6 +141,7 @@ public class ProviderTokenShapesTest {
     Map<String, Object> config = new HashMap<>();
     config.put("issuer", _idp._issuer);
     config.put("jwks.url", _idp.jwksUrl());
+    config.put("allow.insecure", "true");
     config.put("audiences", "1234567890-abc.apps.googleusercontent.com");
     config.put("accept.id.tokens", "true");
     config.put("user.claim", "email");

@@ -51,6 +51,8 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 /// - `source`: `client_credentials` (default, see [ClientCredentialsTokenSource]), `google_service_account` (see
 ///   [GoogleServiceAccountTokenSource]), `http` (see [HttpTokenSource]) or `java` (`class`, `jar.dir`: an
 ///   [OAuthTokenSource] from its own jars, loaded like a custom token handler)
+/// - `allow.insecure` (default false): token endpoint and discovery URLs must be https; `true` also allows plain http,
+///   logged as a warning at start, for a test token endpoint only
 /// - secrets: a source's secret alias (e.g. `client.secret`) is read from the namespace setting of that name, whose
 ///   value deployments inject with Pinot's dynamic configuration rather than writing it to disk
 ///
