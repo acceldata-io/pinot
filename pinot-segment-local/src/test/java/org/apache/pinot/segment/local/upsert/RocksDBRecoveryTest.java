@@ -55,8 +55,8 @@ public class RocksDBRecoveryTest {
       RocksDBPartitionUpsertMetadataManager manager =
           new RocksDBPartitionUpsertMetadataManager("t_REALTIME", 0, context, config);
       manager._store.getPartitionStore().put(0, KEY, VALUE);
-      manager._store.getPartitionStore().checkpoint(new RocksDBRecoveryManifest(manager.recoveryFingerprint(), 4.5, 1, 2,
-          Map.of("seg", new RocksDBRecoveryManifest.Segment(5L, 1, 1))));
+      manager._store.getPartitionStore().checkpoint(new RocksDBRecoveryManifest(manager.recoveryFingerprint(), 4.5, 1,
+          2, Map.of("seg", new RocksDBRecoveryManifest.Segment(5L, 1, 1))));
       close(manager);
 
       RocksDBPartitionUpsertMetadataManager restarted =
