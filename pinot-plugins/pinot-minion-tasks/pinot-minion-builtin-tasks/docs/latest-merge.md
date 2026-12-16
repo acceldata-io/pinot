@@ -59,9 +59,10 @@ Each task logs `rowsRead`, `rowsWritten`, and `rowsRemoved`, with `rowsRemoved =
 
 - Versions are compared only among segments merged by the same task run.
 - An update has to keep the original time-column value so every version lands in the same time bucket. A changed time column puts versions in different buckets, and one merge cannot see both.
-- An update that arrives after a bucket was merged stays as a second copy until a later task includes both segments.
+- An update that arrives after a bucket was merged stays as a second copy. For MergeRollupTask, a later task can include both segments. For RealtimeToOfflineSegmentsTask, neither task re-reads earlier offline segments, so the duplicate persists; use MergeRollupTask with LATEST on the offline table to remove it.
 - Until a merge runs, queries see every version of the recent data.
 - Each event has to carry the full row. A partial event would replace the previous row and drop the columns that were not sent.
 - The in-scope table has to ingest every version. Ingestion-time dedup drops a later row before the Minion sees it.
 - Memory is capped by `latest.maxRowsInMemory` and `latest.maxMergeFanIn`. Disk and runtime still grow with the number of input rows.
 - `RealtimeToOfflineSegmentsTask` does not run on upsert tables.
+- LATEST on a table that also uses upsert passes validation but has no effect, since upsert already keeps only the latest row during ingestion.

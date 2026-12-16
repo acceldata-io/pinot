@@ -24,8 +24,10 @@ This runbook is for operators of servers whose upsert or dedup tables use `Rocks
 `RocksDBTableDedupMetadataManager`. Configuration, sizing and metrics are described in
 [RocksDB-backed upsert and dedup metadata](rocksdb-metadata-store.md).
 
-The store on each server is derived data. It is deleted and rebuilt from the segments every time a partition starts.
-Deleting it, losing the disk, or restarting the server never loses data. It only costs rebuild time.
+The store on each server is derived data. By default, it is rebuilt from the segments when a partition starts. When
+`persistAcrossRestart` is enabled and the checkpoint matches the current segments, the store is reopened from the
+checkpoint instead of rebuilding. Deleting the store, losing the disk, or restarting the server never loses data. It
+only costs rebuild time.
 
 In the commands below, `$CONTROLLER` is the controller URL and `myTable_REALTIME` is the table name with type.
 

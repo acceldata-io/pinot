@@ -186,7 +186,7 @@ public class RocksDBPartitionStoreTest {
     File dir = new File(_tempDir, "p0");
     byte[] key = bytes("a");
     byte[] value = bytes("1");
-    RocksDBRecoveryManifest manifest = new RocksDBRecoveryManifest("fp", 1.5, 1,
+    RocksDBRecoveryManifest manifest = new RocksDBRecoveryManifest("fp", 1.5, 1, 4,
         Map.of("seg", new RocksDBRecoveryManifest.Segment(9L, 3, 1)));
     try (RocksDBPartitionStore store = new RocksDBPartitionStore(dir, List.of("default", "previous"),
         RocksDBMetadataStoreConfig.defaults())) {

@@ -69,6 +69,7 @@ public class DedupKeyStore implements AutoCloseable {
   private final StripedLocks _locks = new StripedLocks(StripedLocks.DEFAULT_NUM_STRIPES);
   private final AtomicLong _numKeys = new AtomicLong();
   private final AtomicLong _numStaleEntries = new AtomicLong();
+  private volatile boolean _cancelled;
 
   public DedupKeyStore(File dir, RocksDBMetadataStoreConfig config) {
     _store = new RocksDBPartitionStore(dir, List.of("default"), config);
@@ -141,6 +142,11 @@ public class DedupKeyStore implements AutoCloseable {
     compute(key, (k, current) -> entry);
   }
 
+  /// Signals running scans to stop early so that close/shutdown is not blocked.
+  public void cancel() {
+    _cancelled = true;
+  }
+
   /**
    * Deletes every entry with a dedup time smaller than {@code smallestTimeToKeep}, unless it changed while the scan
    * ran. Afterwards, releases retired segment ids that no entry references.
@@ -165,11 +171,17 @@ public class DedupKeyStore implements AutoCloseable {
           toDeleteValues.add(value);
           if (toDelete.size() >= DELETE_BATCH_SIZE) {
             numDeleted += deleteIfUnchanged(toDelete, toDeleteValues);
+            if (_cancelled) {
+              break;
+            }
           }
         } else {
           referencedIds.add(MetadataCodec.decodeSegmentId(value));
         }
         if (maxKeysPerSecond > 0 && numKeys % 1000 == 0) {
+          if (_cancelled) {
+            break;
+          }
           PrimaryKeyLocationStore.throttle(numKeys, maxKeysPerSecond, startNs);
         }
       }
@@ -213,6 +225,33 @@ public class DedupKeyStore implements AutoCloseable {
 
   public long getNumStaleEntries() {
     return _numStaleEntries.get();
+  }
+
+  /**
+   * Deletes every entry whose segment id is not in {@code boundIds}. Called after checkpoint recovery to remove stale
+   * keys left by consuming segments that were active when the checkpoint was taken.
+   *
+   * @return number of entries deleted
+   */
+  public long purgeUnboundKeys(Set<Integer> boundIds) {
+    long numDeleted = 0;
+    List<byte[]> toDelete = new ArrayList<>();
+    List<byte[]> toDeleteValues = new ArrayList<>();
+    try (RocksIterator iterator = _store.newIterator(COLUMN_FAMILY)) {
+      for (iterator.seekToFirst(); iterator.isValid(); iterator.next()) {
+        byte[] value = iterator.value();
+        int segmentId = MetadataCodec.decodeSegmentId(value);
+        if (!boundIds.contains(segmentId)) {
+          toDelete.add(iterator.key());
+          toDeleteValues.add(value);
+          if (toDelete.size() >= DELETE_BATCH_SIZE) {
+            numDeleted += deleteIfUnchanged(toDelete, toDeleteValues);
+          }
+        }
+      }
+    }
+    numDeleted += deleteIfUnchanged(toDelete, toDeleteValues);
+    return numDeleted;
   }
 
   @Override
