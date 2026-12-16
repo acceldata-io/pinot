@@ -19,6 +19,7 @@
 package org.apache.pinot.spi.config.table.ingestion;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonPropertyDescription;
 import java.util.List;
@@ -66,7 +67,8 @@ public class StreamIngestionConfig extends BaseJsonConfig {
   @JsonPropertyDescription("Optional table-level enablement override for server-side ingestion OOM protection. "
       + "Supported values are ENABLE, DISABLE and DEFAULT. If unset or DEFAULT, the table follows the server-level "
       + "mode.")
-  private Enablement _oomProtection = Enablement.DEFAULT;
+  @JsonInclude(JsonInclude.Include.NON_NULL)
+  private Enablement _oomProtection;
 
   @JsonCreator
   public StreamIngestionConfig(@JsonProperty("streamConfigMaps") List<Map<String, String>> streamConfigMaps) {

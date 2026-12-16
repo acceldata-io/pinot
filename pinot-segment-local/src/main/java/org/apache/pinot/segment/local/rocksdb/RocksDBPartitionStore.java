@@ -444,6 +444,23 @@ public class RocksDBPartitionStore implements AutoCloseable {
     }
   }
 
+  /**
+   * Closes the store, frees its native resources, and deletes both the live directory and the recovery checkpoint.
+   * Use this for permanent removal (table delete, partition rebalance) instead of {@link #close()}.
+   */
+  public synchronized void destroy() {
+    close();
+    FileUtils.deleteQuietly(recoveryDir(_dir));
+    // Clean up the parent directory if it is now empty (e.g. the per-table dir).
+    File parent = _dir.getParentFile();
+    if (parent != null) {
+      String[] siblings = parent.list();
+      if (siblings != null && siblings.length == 0) {
+        FileUtils.deleteQuietly(parent);
+      }
+    }
+  }
+
   /// Closes the store, frees its native resources and deletes its directory. The checkpoint is kept. Idempotent.
   @Override
   public synchronized void close() {

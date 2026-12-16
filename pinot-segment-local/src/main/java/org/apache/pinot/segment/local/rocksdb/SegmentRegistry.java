@@ -87,6 +87,21 @@ public final class SegmentRegistry {
   }
 
   /**
+   * Ensures that future ids start at or above {@code nextId}. Called during checkpoint recovery to prevent reuse of ids
+   * that were assigned to a consuming segment before the checkpoint was taken.
+   */
+  public synchronized void reserveUpTo(int nextId) {
+    if (nextId > _nextId) {
+      _nextId = nextId;
+    }
+  }
+
+  /// Returns the current next-id high-water mark. Used when writing a checkpoint.
+  public synchronized int getNextId() {
+    return _nextId;
+  }
+
+  /**
    * Binds {@code segment} to an id restored from a checkpoint. Ids assigned afterwards stay above it, so a restored id
    * is never handed to a different segment.
    */

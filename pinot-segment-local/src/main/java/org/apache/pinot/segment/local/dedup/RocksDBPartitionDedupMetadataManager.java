@@ -21,9 +21,11 @@ package org.apache.pinot.segment.local.dedup;
 import com.google.common.annotations.VisibleForTesting;
 import java.io.File;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -143,9 +145,23 @@ public class RocksDBPartitionDedupMetadataManager extends BasePartitionDedupMeta
       return false;
     }
     _store.restoreNumKeys(manifest.getNumPrimaryKeys());
+    _store.getSegmentRegistry().reserveUpTo(manifest.getNextId());
     _largestSeenTime.set(manifest.getWatermark());
     _recoveredSegments = manifest.getSegments();
     _recoveredFromCheckpoint = true;
+    // Purge keys left by consuming segments that were active when the checkpoint was taken.
+    Set<Integer> boundIds = new HashSet<>();
+    for (RocksDBRecoveryManifest.Segment seg : manifest.getSegments().values()) {
+      if (seg.getId() >= 0) {
+        boundIds.add(seg.getId());
+      }
+    }
+    long numPurged = _store.purgeUnboundKeys(boundIds);
+    if (numPurged > 0) {
+      _logger.info("Purged {} stale keys from the RocksDB dedup checkpoint that referenced unbound segment ids",
+          numPurged);
+      _store.restoreNumKeys(manifest.getNumPrimaryKeys() - numPurged);
+    }
     updatePrimaryKeyGauge();
     _serverMetrics.setValueOfPartitionGauge(_tableNameWithType, _partitionId, ServerGauge.ROCKSDB_METADATA_RECOVERED,
         1);
@@ -349,7 +365,7 @@ public class RocksDBPartitionDedupMetadataManager extends BasePartitionDedupMeta
       segments.put(entry.getKey(), new RocksDBRecoveryManifest.Segment(entry.getValue(), id, refCount));
     }
     _store.getPartitionStore().checkpoint(new RocksDBRecoveryManifest(recoveryFingerprint(), _largestSeenTime.get(),
-        getNumPrimaryKeys(), segments));
+        getNumPrimaryKeys(), _store.getSegmentRegistry().getNextId(), segments));
   }
 
   /**
@@ -437,6 +453,11 @@ public class RocksDBPartitionDedupMetadataManager extends BasePartitionDedupMeta
   @Override
   protected void doClose() {
     RocksDBMetadataMetrics.removePartitionGauges(_serverMetrics, _tableNameWithType, _partitionId);
-    _store.close();
+    _store.cancel();
+    if (!_storeConfig.isPersistAcrossRestart()) {
+      _store.getPartitionStore().destroy();
+    } else {
+      _store.close();
+    }
   }
 }

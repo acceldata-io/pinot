@@ -47,29 +47,6 @@ public enum ServerGauge implements AbstractMetrics.Gauge {
   UPSERT_PRIMARY_KEYS_COUNT("upsertPrimaryKeysCount", false),
   // Dedup metrics
   DEDUP_PRIMARY_KEYS_COUNT("dedupPrimaryKeysCount", false),
-  // RocksDB upsert/dedup metadata store metrics
-  ROCKSDB_METADATA_DISK_SIZE_BYTES("bytes", false,
-      "Size of a partition's RocksDB upsert/dedup metadata store: SST files plus memtables"),
-  ROCKSDB_METADATA_STORE_RETRIES("count", false,
-      "Cumulative number of retried RocksDB operations of a partition's metadata store"),
-  ROCKSDB_METADATA_STORE_FAILURES("count", false,
-      "Cumulative number of RocksDB operations of a partition's metadata store that failed after all retries"),
-  ROCKSDB_METADATA_STALE_LOCATIONS("count", false,
-      "Cumulative number of stored keys found pointing at a released segment"),
-  ROCKSDB_METADATA_IN_MEMORY_FALLBACK("state", false,
-      "1 if a table configured for RocksDB metadata uses the in-memory map, 0 otherwise"),
-  ROCKSDB_BLOCK_CACHE_USAGE_BYTES("bytes", true, "Bytes used in the server-wide RocksDB block cache"),
-  ROCKSDB_BLOCK_CACHE_PINNED_USAGE_BYTES("bytes", true, "Bytes pinned in the server-wide RocksDB block cache"),
-  ROCKSDB_BLOCK_CACHE_CAPACITY_BYTES("bytes", true, "Capacity of the server-wide RocksDB block cache"),
-  ROCKSDB_BLOCK_CACHE_HITS("count", true, "Cumulative block cache hits of the server-wide RocksDB cache"),
-  ROCKSDB_BLOCK_CACHE_MISSES("count", true, "Cumulative block cache misses of the server-wide RocksDB cache"),
-  ROCKSDB_BLOCK_CACHE_HIT_RATIO_PERMILLE("permille", true,
-      "Block cache hits per 1000 lookups of the server-wide RocksDB cache; 1000 before the first lookup"),
-  ROCKSDB_METADATA_LOOKUP_COUNT("count", false, "Cumulative RocksDB metadata lookups of a partition"),
-  ROCKSDB_METADATA_LOOKUP_TIME_NS("nanoseconds", false,
-      "Average RocksDB metadata lookup time of a partition, in nanoseconds"),
-  ROCKSDB_METADATA_RECOVERED("state", false,
-      "1 when a partition reopened its RocksDB metadata from a checkpoint, 0 when it rebuilt from segments"),
   CONSUMPTION_QUOTA_UTILIZATION("ratio", false),
   JVM_HEAP_USED_BYTES("bytes", true),
   NETTY_POOLED_USED_DIRECT_MEMORY("bytes", true),
@@ -178,7 +155,31 @@ public enum ServerGauge implements AbstractMetrics.Gauge {
 
   // ThrottleOnCriticalHeapUsageExecutor metrics
   THROTTLE_EXECUTOR_QUEUE_SIZE("count", true,
-      "Current number of tasks in the throttle executor queue");
+      "Current number of tasks in the throttle executor queue"),
+
+  // RocksDB upsert/dedup metadata store metrics (appended to preserve ordinals of earlier gauges)
+  ROCKSDB_METADATA_DISK_SIZE_BYTES("bytes", false,
+      "Size of a partition's RocksDB upsert/dedup metadata store: SST files plus memtables"),
+  ROCKSDB_METADATA_STORE_RETRIES("count", false,
+      "Cumulative number of retried RocksDB operations of a partition's metadata store"),
+  ROCKSDB_METADATA_STORE_FAILURES("count", false,
+      "Cumulative number of RocksDB operations of a partition's metadata store that failed after all retries"),
+  ROCKSDB_METADATA_STALE_LOCATIONS("count", false,
+      "Cumulative number of stored keys found pointing at a released segment"),
+  ROCKSDB_METADATA_IN_MEMORY_FALLBACK("state", false,
+      "1 if a table configured for RocksDB metadata uses the in-memory map, 0 otherwise"),
+  ROCKSDB_BLOCK_CACHE_USAGE_BYTES("bytes", true, "Bytes used in the server-wide RocksDB block cache"),
+  ROCKSDB_BLOCK_CACHE_PINNED_USAGE_BYTES("bytes", true, "Bytes pinned in the server-wide RocksDB block cache"),
+  ROCKSDB_BLOCK_CACHE_CAPACITY_BYTES("bytes", true, "Capacity of the server-wide RocksDB block cache"),
+  ROCKSDB_BLOCK_CACHE_HITS("count", true, "Cumulative block cache hits of the server-wide RocksDB cache"),
+  ROCKSDB_BLOCK_CACHE_MISSES("count", true, "Cumulative block cache misses of the server-wide RocksDB cache"),
+  ROCKSDB_BLOCK_CACHE_HIT_RATIO_PERMILLE("permille", true,
+      "Block cache hits per 1000 lookups of the server-wide RocksDB cache; 1000 before the first lookup"),
+  ROCKSDB_METADATA_LOOKUP_COUNT("count", false, "Cumulative RocksDB metadata lookups of a partition"),
+  ROCKSDB_METADATA_LOOKUP_TIME_NS("nanoseconds", false,
+      "Average RocksDB metadata lookup time of a partition, in nanoseconds"),
+  ROCKSDB_METADATA_RECOVERED("state", false,
+      "1 when a partition reopened its RocksDB metadata from a checkpoint, 0 when it rebuilt from segments");
 
   private final String _gaugeName;
   private final String _unit;

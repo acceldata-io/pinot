@@ -24,11 +24,13 @@ import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -156,9 +158,22 @@ public class RocksDBPartitionUpsertMetadataManager extends BasePartitionUpsertMe
       return false;
     }
     _store.restoreNumPrimaryKeys(manifest.getNumPrimaryKeys());
+    _store.getSegmentRegistry().reserveUpTo(manifest.getNextId());
     setWatermark(manifest.getWatermark());
     _recoveredSegments = manifest.getSegments();
     _recoveredFromCheckpoint = true;
+    // Purge keys left by consuming segments that were active when the checkpoint was taken.
+    Set<Integer> boundIds = new HashSet<>();
+    for (RocksDBRecoveryManifest.Segment seg : manifest.getSegments().values()) {
+      if (seg.getId() >= 0) {
+        boundIds.add(seg.getId());
+      }
+    }
+    long numPurged = _store.purgeUnboundKeys(boundIds);
+    if (numPurged > 0) {
+      _logger.info("Purged {} stale keys from the RocksDB checkpoint that referenced unbound segment ids", numPurged);
+      _store.restoreNumPrimaryKeys(manifest.getNumPrimaryKeys() - numPurged);
+    }
     updatePrimaryKeyGauge();
     _serverMetrics.setValueOfPartitionGauge(_tableNameWithType, _partitionId, ServerGauge.ROCKSDB_METADATA_RECOVERED,
         1);
@@ -204,6 +219,12 @@ public class RocksDBPartitionUpsertMetadataManager extends BasePartitionUpsertMe
     if (!complete || !_storeConfig.isPersistAcrossRestart()) {
       return;
     }
+    // Skip the checkpoint while the async TTL scan is running. The scan modifies bitmaps and RocksDB concurrently,
+    // so a checkpoint taken now could be inconsistent. The next snapshot after the scan finishes will pick it up.
+    if (_ttlScanRunning.get()) {
+      _logger.info("Skip RocksDB checkpoint because an async TTL scan is running");
+      return;
+    }
     Map<String, RocksDBRecoveryManifest.Segment> segments = new LinkedHashMap<>();
     for (IndexSegment segment : _trackedSegments) {
       if (!(segment instanceof ImmutableSegment)) {
@@ -220,8 +241,9 @@ public class RocksDBPartitionUpsertMetadataManager extends BasePartitionUpsertMe
       long refCount = id >= 0 ? _store.getSegmentRegistry().getRefCount(id) : 0;
       segments.put(segment.getSegmentName(), new RocksDBRecoveryManifest.Segment(crc, id, refCount));
     }
+    int nextId = _store.getSegmentRegistry().getNextId();
     RocksDBRecoveryManifest manifest =
-        new RocksDBRecoveryManifest(recoveryFingerprint(), getWatermark(), getNumPrimaryKeys(), segments);
+        new RocksDBRecoveryManifest(recoveryFingerprint(), getWatermark(), getNumPrimaryKeys(), nextId, segments);
     try {
       _store.getPartitionStore().checkpoint(manifest);
     } catch (RuntimeException e) {
@@ -705,7 +727,12 @@ public class RocksDBPartitionUpsertMetadataManager extends BasePartitionUpsertMe
   @Override
   protected void doClose() {
     RocksDBMetadataMetrics.removePartitionGauges(_serverMetrics, _tableNameWithType, _partitionId);
-    _store.close();
+    _store.cancel();
+    if (!_storeConfig.isPersistAcrossRestart()) {
+      _store.getPartitionStore().destroy();
+    } else {
+      _store.close();
+    }
   }
 
   @VisibleForTesting

@@ -44,6 +44,7 @@ public final class RocksDBRecoveryManifest {
   private final String _fingerprint;
   private final double _watermark;
   private final long _numPrimaryKeys;
+  private final int _nextId;
   private final Map<String, Segment> _segments;
 
   /// One sealed segment covered by the checkpoint.
@@ -73,11 +74,12 @@ public final class RocksDBRecoveryManifest {
     }
   }
 
-  public RocksDBRecoveryManifest(String fingerprint, double watermark, long numPrimaryKeys,
+  public RocksDBRecoveryManifest(String fingerprint, double watermark, long numPrimaryKeys, int nextId,
       Map<String, Segment> segments) {
     _fingerprint = fingerprint;
     _watermark = watermark;
     _numPrimaryKeys = numPrimaryKeys;
+    _nextId = nextId;
     _segments = Collections.unmodifiableMap(new LinkedHashMap<>(segments));
   }
 
@@ -91,6 +93,12 @@ public final class RocksDBRecoveryManifest {
 
   public long getNumPrimaryKeys() {
     return _numPrimaryKeys;
+  }
+
+  /// The segment-registry high-water mark at the time of the checkpoint. Restored on recovery so that no id assigned
+  /// to a consuming segment before the checkpoint is handed out again.
+  public int getNextId() {
+    return _nextId;
   }
 
   public Map<String, Segment> getSegments() {
@@ -128,6 +136,7 @@ public final class RocksDBRecoveryManifest {
     text.append("fingerprint\t").append(_fingerprint).append('\n');
     text.append("watermark\t").append(_watermark).append('\n');
     text.append("keys\t").append(_numPrimaryKeys).append('\n');
+    text.append("nextId\t").append(_nextId).append('\n');
     for (Map.Entry<String, Segment> entry : _segments.entrySet()) {
       Segment segment = entry.getValue();
       text.append("segment\t").append(segment.getCrc()).append('\t').append(segment.getId()).append('\t')
@@ -146,6 +155,7 @@ public final class RocksDBRecoveryManifest {
       String fingerprint = null;
       double watermark = Double.NEGATIVE_INFINITY;
       long numPrimaryKeys = -1;
+      int nextId = 0;
       Map<String, Segment> segments = new LinkedHashMap<>();
       boolean header = true;
       for (String line : Files.readAllLines(file.toPath(), StandardCharsets.UTF_8)) {
@@ -170,6 +180,9 @@ public final class RocksDBRecoveryManifest {
           case "keys":
             numPrimaryKeys = Long.parseLong(parts[1]);
             break;
+          case "nextId":
+            nextId = Integer.parseInt(parts[1]);
+            break;
           case "segment":
             segments.put(parts[4], new Segment(Long.parseLong(parts[1]), Integer.parseInt(parts[2]),
                 Long.parseLong(parts[3])));
@@ -181,7 +194,7 @@ public final class RocksDBRecoveryManifest {
       if (fingerprint == null || numPrimaryKeys < 0) {
         return null;
       }
-      return new RocksDBRecoveryManifest(fingerprint, watermark, numPrimaryKeys, segments);
+      return new RocksDBRecoveryManifest(fingerprint, watermark, numPrimaryKeys, nextId, segments);
     } catch (Exception e) {
       return null;
     }
