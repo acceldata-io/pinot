@@ -104,12 +104,22 @@ final class CachingTokenSource {
     scheduleRefresh(Duration.ZERO);
   }
 
-  /// Stops background refreshes.
-  synchronized void close() {
-    _closed = true;
-    if (_nextRefresh != null) {
-      _nextRefresh.cancel(false);
-      _nextRefresh = null;
+  /// Stops background refreshes and closes the token source (releasing its class loader, if it has its own).
+  void close() {
+    synchronized (this) {
+      if (_closed) {
+        return;
+      }
+      _closed = true;
+      if (_nextRefresh != null) {
+        _nextRefresh.cancel(false);
+        _nextRefresh = null;
+      }
+    }
+    try {
+      _source.close();
+    } catch (RuntimeException e) {
+      LOGGER.warn("Token source {}: failed to close", _name, e);
     }
   }
 

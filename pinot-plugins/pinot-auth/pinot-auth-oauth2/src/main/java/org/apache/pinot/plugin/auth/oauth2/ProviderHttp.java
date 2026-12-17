@@ -18,18 +18,25 @@
  */
 package org.apache.pinot.plugin.auth.oauth2;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Base64;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.StringJoiner;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Flow;
 import javax.annotation.Nullable;
 import javax.net.ssl.SSLContext;
 import org.apache.pinot.spi.env.PinotConfiguration;
@@ -38,7 +45,14 @@ import org.slf4j.LoggerFactory;
 
 
 /// HTTP calls from token handlers to an identity provider: connect and request timeouts, no redirects (a redirect is
-/// never followed with a token or a client secret), and a response size cap. Thread-safe; one per handler.
+/// never followed with a token or a client secret), and a response size cap enforced while the answer is read, so an
+/// oversized answer is dropped once it passes the cap instead of being read into memory first. Thread-safe; one per
+/// handler.
+///
+/// Instances without their own TLS context share one JDK HTTP client per connect timeout: a client keeps a selector
+/// thread and its connections until it is garbage collected, so token sources created per call (e.g. by
+/// [ServiceTokens]) would otherwise leave one behind per call. An instance with its own TLS context (mutual TLS) has
+/// its own client, released by [#close()].
 ///
 /// Identity provider URLs must use https (see [#requireHttps]): tokens, client secrets and signing keys travel over
 /// them. `allow.insecure=true` in a handler's or token source's settings also allows plain http, for test providers
@@ -48,8 +62,10 @@ final class ProviderHttp {
   static final int DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024;
   /// Setting of a handler or token source that also allows plain http provider URLs (default false).
   static final String ALLOW_INSECURE = "allow.insecure";
+  private static final Map<Duration, HttpClient> SHARED_CLIENTS = new ConcurrentHashMap<>();
 
   private final HttpClient _client;
+  private final boolean _ownClient;
   private final Duration _timeout;
   private final int _maxResponseBytes;
 
@@ -61,12 +77,31 @@ final class ProviderHttp {
   ProviderHttp(long timeoutMs, int maxResponseBytes, @Nullable SSLContext sslContext) {
     _timeout = Duration.ofMillis(timeoutMs);
     _maxResponseBytes = maxResponseBytes;
-    HttpClient.Builder builder =
-        HttpClient.newBuilder().connectTimeout(_timeout).followRedirects(HttpClient.Redirect.NEVER);
-    if (sslContext != null) {
-      builder.sslContext(sslContext);
+    _ownClient = sslContext != null;
+    _client = _ownClient ? newClient(_timeout).sslContext(sslContext).build()
+        : SHARED_CLIENTS.computeIfAbsent(_timeout, timeout -> newClient(timeout).build());
+  }
+
+  private static HttpClient.Builder newClient(Duration connectTimeout) {
+    return HttpClient.newBuilder().connectTimeout(connectTimeout).followRedirects(HttpClient.Redirect.NEVER);
+  }
+
+  /// Releases this instance's own HTTP client (one with its own TLS context) where the Java runtime can close one
+  /// (Java 21 and later; before that it is released when garbage collected). A shared client stays open for the
+  /// other instances.
+  void close() {
+    if (_ownClient && _client instanceof AutoCloseable) {
+      try {
+        ((AutoCloseable) _client).close();
+      } catch (Exception e) {
+        LOGGER.debug("Failed to close an identity provider HTTP client", e);
+      }
     }
-    _client = builder.build();
+  }
+
+  /// For tests: the HTTP client of this instance.
+  HttpClient getClient() {
+    return _client;
   }
 
   /// Status and body of a provider answer.
@@ -106,18 +141,70 @@ final class ProviderHttp {
 
   Answer send(HttpRequest request)
       throws IOException {
+    String host = request.uri().getHost();
     HttpResponse<byte[]> response;
     try {
-      response = _client.send(request, HttpResponse.BodyHandlers.ofByteArray());
+      response = _client.send(request, info -> new LimitedBody(host, _maxResponseBytes));
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
-      throw new IOException("Interrupted calling " + request.uri().getHost(), e);
+      throw new IOException("Interrupted calling " + host, e);
     }
     byte[] body = response.body() == null ? new byte[0] : response.body();
-    if (body.length > _maxResponseBytes) {
-      throw new IOException("Answer from " + request.uri().getHost() + " exceeds " + _maxResponseBytes + " bytes");
-    }
     return new Answer(response.statusCode(), new String(body, StandardCharsets.UTF_8));
+  }
+
+  /// Collects an answer body up to a size cap: past the cap the transfer is cancelled (the connection is dropped) and
+  /// the body fails, without reading or keeping the rest.
+  static final class LimitedBody implements HttpResponse.BodySubscriber<byte[]> {
+    private final String _host;
+    private final int _maxBytes;
+    private final ByteArrayOutputStream _body = new ByteArrayOutputStream();
+    private final CompletableFuture<byte[]> _result = new CompletableFuture<>();
+    private Flow.Subscription _subscription;
+
+    LimitedBody(String host, int maxBytes) {
+      _host = host;
+      _maxBytes = maxBytes;
+    }
+
+    @Override
+    public CompletionStage<byte[]> getBody() {
+      return _result;
+    }
+
+    @Override
+    public void onSubscribe(Flow.Subscription subscription) {
+      _subscription = subscription;
+      subscription.request(Long.MAX_VALUE);
+    }
+
+    @Override
+    public void onNext(List<ByteBuffer> buffers) {
+      if (_result.isDone()) {
+        return;
+      }
+      for (ByteBuffer buffer : buffers) {
+        int length = buffer.remaining();
+        if (length > _maxBytes - _body.size()) {
+          _subscription.cancel();
+          _result.completeExceptionally(new IOException("Answer from " + _host + " exceeds " + _maxBytes + " bytes"));
+          return;
+        }
+        byte[] chunk = new byte[length];
+        buffer.get(chunk);
+        _body.write(chunk, 0, length);
+      }
+    }
+
+    @Override
+    public void onError(Throwable throwable) {
+      _result.completeExceptionally(throwable);
+    }
+
+    @Override
+    public void onComplete() {
+      _result.complete(_body.toByteArray());
+    }
   }
 
   /// Whether these handler or token source settings allow plain http provider URLs (`allow.insecure`).
