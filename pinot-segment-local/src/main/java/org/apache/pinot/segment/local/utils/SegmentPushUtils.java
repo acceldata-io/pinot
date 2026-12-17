@@ -190,11 +190,15 @@ public class SegmentPushUtils implements Serializable {
           retryWaitMs = spec.getPushJobSpec().getPushRetryIntervalMillis();
         }
         RetryPolicies.exponentialBackoffRetryPolicy(attempts, retryWaitMs, 5).attempt(() -> {
-          try (InputStream inputStream = fileSystem.open(tarFileURI)) {
-            SimpleHttpResponse response =
-                FILE_UPLOAD_DOWNLOAD_CLIENT.uploadSegment(FileUploadDownloadClient.getUploadSegmentURI(controllerURI),
-                    segmentName, inputStream, currentHeaders(spec, headers),
+          try {
+            URI uploadURI = FileUploadDownloadClient.getUploadSegmentURI(controllerURI);
+            // The segment is opened for each request: a request retried with a renewed credential sends it again
+            SimpleHttpResponse response = sendWithCredentialRenewal(spec, headers, requestHeaders -> {
+              try (InputStream inputStream = fileSystem.open(tarFileURI)) {
+                return FILE_UPLOAD_DOWNLOAD_CLIENT.uploadSegment(uploadURI, segmentName, inputStream, requestHeaders,
                     parameters, tableName, tableType);
+              }
+            });
             LOGGER.info("Response for pushing table {} segment {} to location {} - {}: {}", tableName, segmentName,
                 controllerURI, response.getStatusCode(), response.getResponse());
             return true;
@@ -249,9 +253,10 @@ public class SegmentPushUtils implements Serializable {
         }
         RetryPolicies.exponentialBackoffRetryPolicy(attempts, retryWaitMs, 5).attempt(() -> {
           try {
-            SimpleHttpResponse response = FILE_UPLOAD_DOWNLOAD_CLIENT
-                .sendSegmentUri(FileUploadDownloadClient.getUploadSegmentURI(controllerURI), segmentUri,
-                    currentHeaders(spec, headers), parameters, HttpClient.DEFAULT_SOCKET_TIMEOUT_MS);
+            URI uploadURI = FileUploadDownloadClient.getUploadSegmentURI(controllerURI);
+            SimpleHttpResponse response = sendWithCredentialRenewal(spec, headers,
+                requestHeaders -> FILE_UPLOAD_DOWNLOAD_CLIENT.sendSegmentUri(uploadURI, segmentUri, requestHeaders,
+                    parameters, HttpClient.DEFAULT_SOCKET_TIMEOUT_MS));
             LOGGER.info("Response for pushing table {} segment uri {} to location {} - {}: {}", tableName, segmentUri,
                 controllerURI, response.getStatusCode(), response.getResponse());
             return true;
@@ -340,19 +345,21 @@ public class SegmentPushUtils implements Serializable {
             retryWaitMs = spec.getPushJobSpec().getPushRetryIntervalMillis();
           }
           RetryPolicies.exponentialBackoffRetryPolicy(attempts, retryWaitMs, 5).attempt(() -> {
-            List<Header> reqHttpHeaders = new ArrayList<>(currentHeaders(spec, headers));
             try {
-              reqHttpHeaders.add(new BasicHeader(FileUploadDownloadClient.CustomHeaders.DOWNLOAD_URI, segmentUriPath));
-              reqHttpHeaders.add(new BasicHeader(FileUploadDownloadClient.CustomHeaders.UPLOAD_TYPE,
-                  FileUploadDownloadClient.FileUploadType.METADATA.toString()));
-              if (spec.getPushJobSpec() != null) {
-                reqHttpHeaders.add(new BasicHeader(FileUploadDownloadClient.CustomHeaders.COPY_SEGMENT_TO_DEEP_STORE,
-                    String.valueOf(spec.getPushJobSpec().getCopyToDeepStoreForMetadataPush())));
-              }
-
-              SimpleHttpResponse response = FILE_UPLOAD_DOWNLOAD_CLIENT.uploadSegmentMetadata(
-                  FileUploadDownloadClient.getUploadSegmentURI(controllerURI), segmentName,
-                  segmentMetadataFile, reqHttpHeaders, parameters, HttpClient.DEFAULT_SOCKET_TIMEOUT_MS);
+              URI uploadURI = FileUploadDownloadClient.getUploadSegmentURI(controllerURI);
+              SimpleHttpResponse response = sendWithCredentialRenewal(spec, headers, requestHeaders -> {
+                List<Header> reqHttpHeaders = new ArrayList<>(requestHeaders);
+                reqHttpHeaders.add(
+                    new BasicHeader(FileUploadDownloadClient.CustomHeaders.DOWNLOAD_URI, segmentUriPath));
+                reqHttpHeaders.add(new BasicHeader(FileUploadDownloadClient.CustomHeaders.UPLOAD_TYPE,
+                    FileUploadDownloadClient.FileUploadType.METADATA.toString()));
+                if (spec.getPushJobSpec() != null) {
+                  reqHttpHeaders.add(new BasicHeader(FileUploadDownloadClient.CustomHeaders.COPY_SEGMENT_TO_DEEP_STORE,
+                      String.valueOf(spec.getPushJobSpec().getCopyToDeepStoreForMetadataPush())));
+                }
+                return FILE_UPLOAD_DOWNLOAD_CLIENT.uploadSegmentMetadata(uploadURI, segmentName, segmentMetadataFile,
+                    reqHttpHeaders, parameters, HttpClient.DEFAULT_SOCKET_TIMEOUT_MS);
+              });
               LOGGER.info("Response for pushing table {} segment {} to location {} - {}: {}", tableName, segmentName,
                   controllerURI, response.getStatusCode(), response.getResponse());
               return true;
@@ -418,12 +425,14 @@ public class SegmentPushUtils implements Serializable {
           retryWaitMs = spec.getPushJobSpec().getPushRetryIntervalMillis();
         }
         RetryPolicies.exponentialBackoffRetryPolicy(attempts, retryWaitMs, 5).attempt(() -> {
-          List<Header> reqHttpHeaders = new ArrayList<>(currentHeaders(spec, headers));
           try {
-            addHeaders(spec, reqHttpHeaders);
             URI segmentUploadURI = getBatchSegmentUploadURI(controllerURI);
-            SimpleHttpResponse response = FILE_UPLOAD_DOWNLOAD_CLIENT.uploadSegmentMetadataFiles(segmentUploadURI,
-                allSegmentsMetadataMap, reqHttpHeaders, parameters, HttpClient.DEFAULT_SOCKET_TIMEOUT_MS);
+            SimpleHttpResponse response = sendWithCredentialRenewal(spec, headers, requestHeaders -> {
+              List<Header> reqHttpHeaders = new ArrayList<>(requestHeaders);
+              addHeaders(spec, reqHttpHeaders);
+              return FILE_UPLOAD_DOWNLOAD_CLIENT.uploadSegmentMetadataFiles(segmentUploadURI, allSegmentsMetadataMap,
+                  reqHttpHeaders, parameters, HttpClient.DEFAULT_SOCKET_TIMEOUT_MS);
+            });
             LOGGER.info("Response for pushing table {} segments {} to location {} - {}: {}", tableName,
                 segmentMetadataFileMap.keySet(), controllerURI, response.getStatusCode(), response.getResponse());
             return true;
@@ -516,14 +525,40 @@ public class SegmentPushUtils implements Serializable {
     return FileUploadDownloadClient.getBatchSegmentUploadURI(controllerURI);
   }
 
-  /// The headers of one request: the given ones, with the job's current credential when its `authConfig` renews
-  /// credentials (e.g. OAuth 2.0 tokens), so that a long push keeps working after the first credential expired.
-  private static List<Header> currentHeaders(SegmentGenerationJobSpec spec, List<Header> headers) {
+  /// One request to the controller, given the headers to send.
+  @FunctionalInterface
+  private interface ControllerRequest {
+    SimpleHttpResponse send(List<Header> headers)
+        throws IOException, HttpErrorStatusException;
+  }
+
+  /// Sends one request with the given headers. When the job's `authConfig` renews credentials (e.g. OAuth 2.0
+  /// tokens), the request carries the job's current credential, so that a long push keeps working after the first
+  /// credential expired; and when the controller answers 401 (e.g. the token was revoked before its expiry) and the
+  /// provider can renew it, the rejected credential is dropped and the request is sent once more with a new one.
+  /// Jobs without an `authConfig` send the given headers, once.
+  private static SimpleHttpResponse sendWithCredentialRenewal(SegmentGenerationJobSpec spec, List<Header> headers,
+      ControllerRequest request)
+      throws IOException, HttpErrorStatusException {
     Map<String, String> authConfig = spec.getAuthConfig();
     if (authConfig == null || authConfig.isEmpty()) {
-      return headers;
+      return request.send(headers);
     }
-    List<Header> credential = AuthProviderUtils.toRequestHeaders(AuthProviderUtils.makeAuthProvider(spec));
+    AuthProvider authProvider = AuthProviderUtils.makeAuthProvider(spec);
+    try {
+      return request.send(withCredential(headers, authProvider));
+    } catch (HttpErrorStatusException e) {
+      if (!AuthProviderUtils.onUnauthorized(authProvider, e)) {
+        throw e;
+      }
+      LOGGER.warn("Controller rejected the job's credential (401), retrying once with a renewed credential");
+      return request.send(withCredential(headers, authProvider));
+    }
+  }
+
+  /// The given headers, with the provider's credential in place of any credential header among them.
+  private static List<Header> withCredential(List<Header> headers, AuthProvider authProvider) {
+    List<Header> credential = AuthProviderUtils.toRequestHeaders(authProvider);
     Set<String> names = new HashSet<>();
     credential.forEach(header -> names.add(header.getName().toLowerCase(Locale.ROOT)));
     List<Header> result = new ArrayList<>();
