@@ -288,6 +288,55 @@ public class HttpTokenHandlerTest {
     assertRejected(equals, "eq-no-field", "success.condition");
   }
 
+  /// A condition on an array field compares its elements: `==` holds when the array contains the value, `!=` when it
+  /// does not (an answer listing a blocked role is refused by `$.roles != 'blocked'`).
+  @Test
+  public void testConditionOnAnArrayField() {
+    Map<String, Object> settings = settings();
+    settings.put("success.condition", "$.roles == 'pinot-user'");
+    HttpTokenHandler contains = handler(settings);
+    answer("/v1/token/validate", 200, validWith("\"roles\":[\"other\",\"pinot-user\"]"));
+    assertEquals(contains.validate("member").getUser(), "alice");
+    answer("/v1/token/validate", 200, validWith("\"roles\":[\"other\"]"));
+    assertRejected(contains, "not-member", "success.condition");
+    answer("/v1/token/validate", 200, validWith("\"roles\":\"pinot-user\""));
+    assertEquals(contains.validate("scalar").getUser(), "alice");
+
+    settings.put("success.condition", "$.roles != 'blocked'");
+    HttpTokenHandler excludes = handler(settings);
+    answer("/v1/token/validate", 200, validWith("\"roles\":[\"blocked\",\"pinot-user\"]"));
+    assertRejected(excludes, "blocked", "success.condition");
+    answer("/v1/token/validate", 200, validWith("\"roles\":[\"pinot-user\"]"));
+    assertEquals(excludes.validate("allowed").getUser(), "alice");
+  }
+
+  /// A field holding an object or a nested array cannot be compared with the value: the condition is not met for
+  /// either operator, as for a missing field.
+  @Test
+  public void testConditionOnANonScalarField() {
+    Map<String, Object> settings = settings();
+    settings.put("success.condition", "$.status != 'revoked'");
+    HttpTokenHandler notRevoked = handler(settings);
+    answer("/v1/token/validate", 200, validWith("\"status\":{\"code\":\"revoked\"}"));
+    assertRejected(notRevoked, "ne-object", "success.condition");
+    answer("/v1/token/validate", 200, validWith("\"status\":\"active\""));
+    assertEquals(notRevoked.validate("ne-scalar").getUser(), "alice");
+
+    settings.put("success.condition", "$.roles != 'x'");
+    HttpTokenHandler notX = handler(settings);
+    answer("/v1/token/validate", 200, validWith("\"roles\":[[\"x\"]]"));
+    assertRejected(notX, "ne-nested", "success.condition");
+    answer("/v1/token/validate", 200, validWith("\"roles\":[\"y\",{\"name\":\"x\"}]"));
+    assertRejected(notX, "ne-mixed", "success.condition");
+    answer("/v1/token/validate", 200, validWith("\"roles\":[\"y\"]"));
+    assertEquals(notX.validate("ne-list").getUser(), "alice");
+
+    settings.put("success.condition", "$.status == 'revoked'");
+    HttpTokenHandler revoked = handler(settings);
+    answer("/v1/token/validate", 200, validWith("\"status\":{\"code\":\"revoked\"}"));
+    assertRejected(revoked, "eq-object", "success.condition");
+  }
+
   /// The operator is the one outside quotes: `'a!=b'` is the value of an `==` comparison.
   @Test
   public void testConditionOperatorInsideQuotedValue() {

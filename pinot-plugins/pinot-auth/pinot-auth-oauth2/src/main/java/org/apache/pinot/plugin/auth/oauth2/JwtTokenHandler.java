@@ -77,7 +77,8 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 ///   only together with `hmac.secret.alias` (the shared secret, resolved from the secret store)
 /// - `clock.skew.seconds`: default 60
 /// - `token.type`: required `typ` header, e.g. `at+jwt`; unset accepts `JWT` or no `typ`
-/// - `required.claims`: comma-separated `claim=value` pairs, e.g. `hd=example.com`
+/// - `required.claims`: comma-separated `claim=value` pairs, e.g. `hd=example.com`; an array claim (e.g. `amr`) must
+///   contain the value
 /// - `accept.id.tokens`: default false; OpenID Connect ID tokens (carrying `nonce`, `at_hash` or `c_hash`) are rejected
 ///   unless set
 /// - `user.claim` (default `sub`), `groups.claim` (default `groups`)
@@ -253,8 +254,7 @@ public class JwtTokenHandler implements OAuthTokenHandler {
           + "signature", _challenge, e);
     }
     for (Map.Entry<String, String> required : _requiredClaims.entrySet()) {
-      Object value = claims.getClaim(required.getKey());
-      if (value == null || !required.getValue().equals(String.valueOf(value))) {
+      if (!hasValue(claims.getClaim(required.getKey()), required.getValue())) {
         throw reject("claim '" + required.getKey() + "' does not have the required value");
       }
     }
@@ -267,6 +267,39 @@ public class JwtTokenHandler implements OAuthTokenHandler {
     }
     return new TokenIdentity((String) user, groups(claims.getClaim(_groupsClaim)), scopes(claims), Instant.ofEpochMilli(
         claims.getExpirationTime().getTime()), claims.getIssuer(), new LinkedHashMap<>(claims.getClaims()));
+  }
+
+  /// Whether a claim (or provider answer field) has a value: a string, number or boolean must equal it as text, an
+  /// array (e.g. `aud`, `groups`, `amr`) must contain such an element equal to it. Objects and nested arrays never
+  /// match, nor does a missing value.
+  static boolean hasValue(@Nullable Object claim, String value) {
+    if (claim instanceof Collection) {
+      for (Object item : (Collection<?>) claim) {
+        if (isScalar(item) && value.equals(String.valueOf(item))) {
+          return true;
+        }
+      }
+      return false;
+    }
+    return isScalar(claim) && value.equals(String.valueOf(claim));
+  }
+
+  /// Whether a value can be compared by [#hasValue]: a string, number or boolean, or an array of only those. An object,
+  /// a nested array or an array holding one cannot: a `!=` check on it must not hold either.
+  static boolean isComparable(@Nullable Object value) {
+    if (value instanceof Collection) {
+      for (Object item : (Collection<?>) value) {
+        if (!isScalar(item)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return isScalar(value);
+  }
+
+  private static boolean isScalar(@Nullable Object value) {
+    return value instanceof String || value instanceof Number || value instanceof Boolean;
   }
 
   private AuthenticationException reject(String reason) {
