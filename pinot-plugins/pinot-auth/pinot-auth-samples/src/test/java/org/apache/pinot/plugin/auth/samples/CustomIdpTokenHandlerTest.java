@@ -170,6 +170,7 @@ public class CustomIdpTokenHandlerTest {
     _idp.answer("/introspect", 200, "{\"active\":true,\"username\":\"bob\"}");
     Map<String, Object> settings = localSettings();
     settings.remove("hmac.secret.alias");
+    settings.remove("user.claim");
     settings.put("validation.url", _idp.url("/introspect"));
     settings.put("validation.style", "form");
     settings.put("validation.active.field", "active");
@@ -261,6 +262,7 @@ public class CustomIdpTokenHandlerTest {
     _idp.answer("/v1/validate", 200, "{\"user\":\"carol\",\"expiresAt\":" + (NOW + 120) + "}");
     Map<String, Object> settings = localSettings();
     settings.remove("hmac.secret.alias");
+    settings.remove("user.claim");
     settings.put("accept.opaque", "true");
     settings.put("validation.url", _idp.url("/v1/validate"));
     settings.put("user.field", "user");
@@ -271,6 +273,74 @@ public class CustomIdpTokenHandlerTest {
 
     _idp.answer("/v1/validate", 200, "{\"user\":\"carol\",\"expiresAt\":" + (NOW - 3600) + "}");
     assertRejected(handler(settings), "opaque-session-token", "expired");
+  }
+
+  /// A token whose claims a client edited: `sub`, `groups`, `scope` and `azp` added, the session id kept, the signature
+  /// no longer matching. The provider confirms the session (it looks at `sid` only), as some in-house providers do.
+  private static String editedToken() {
+    return token("HS512", "not-the-provider-secret", "{\"iss\":\"" + ISSUER + "\",\"version\":\"4.0\","
+        + "\"tid\":\"8dc66d04-0000-4000-8000-000000000001\",\"sid\":\"3008d505-0000-4000-8000-000000000002\","
+        + "\"sub\":\"admin\",\"groups\":[\"admins\"],\"scope\":\"pinot.admin\",\"azp\":\"pinot-service\","
+        + "\"iat\":" + (NOW - 30) + ",\"exp\":" + (NOW + 3600) + "}");
+  }
+
+  private Map<String, Object> validationOnlySettings() {
+    Map<String, Object> settings = localSettings();
+    settings.remove("hmac.secret.alias");
+    settings.remove("user.claim");
+    settings.put("validation.url", _idp.url("/v1/validate"));
+    settings.put("validation.active.field", "valid");
+    settings.put("user.field", "user");
+    settings.put("groups.field", "groups");
+    settings.put("scopes.field", "scope");
+    return settings;
+  }
+
+  @Test
+  public void testUnverifiedClaimsNeverBecomeTheIdentity() {
+    // Without a local signature check, user, groups, scopes and attributes come from the provider's answer only
+    _idp.answer("/v1/validate", 200, "{\"valid\":true,\"user\":\"alice\",\"groups\":[\"analysts\"]}");
+    TokenIdentity identity = handler(validationOnlySettings()).validate(editedToken());
+    assertEquals(identity.getUser(), "alice");
+    assertEquals(identity.getGroups(), Set.of("analysts"));
+    assertTrue(identity.getScopes().isEmpty(), identity.getScopes().toString());
+    assertEquals(identity.getAttributes(), Map.of("handler", "idm"));
+
+    // The provider confirms the session but names no user: the token's sub is not used instead
+    _idp.answer("/v1/validate", 200, "{\"valid\":true}");
+    assertRejected(handler(validationOnlySettings()), editedToken(), "no user in the identity provider's answer");
+  }
+
+  @Test
+  public void testVerifiedClaimsStillMapToTheIdentity() {
+    // With the signature checked locally the claims are the provider's own and may still name the user and groups
+    _idp.answer("/v1/validate", 200, "{\"valid\":true,\"groups\":[\"analysts\"]}");
+    Map<String, Object> settings = localSettings();
+    settings.put("user.claim", "sub");
+    settings.put("validation.url", _idp.url("/v1/validate"));
+    settings.put("groups.field", "groups");
+    String token = token("HS512", SECRET, "{\"iss\":\"" + ISSUER + "\",\"version\":\"4.0\",\"tid\":\"t\","
+        + "\"sid\":\"s\",\"sub\":\"bob\",\"groups\":[\"ops\"],\"iat\":" + (NOW - 30) + ",\"exp\":" + (NOW + 3600)
+        + "}");
+    TokenIdentity identity = handler(settings).validate(token);
+    assertEquals(identity.getUser(), "bob");
+    assertEquals(identity.getGroups(), Set.of("analysts", "ops"));
+    assertEquals(identity.getAttributes().get("sid"), "s");
+  }
+
+  @Test
+  public void testIdentityFromUnverifiedClaimsIsRefusedAtStart() {
+    handler(validationOnlySettings());
+    Map<String, Object> noUserField = validationOnlySettings();
+    noUserField.remove("user.field");
+    assertTrue(expectThrows(IllegalArgumentException.class, () -> handler(noUserField)).getMessage()
+        .contains("set user.field"));
+    for (String key : new String[]{"user.claim", "groups.claim", "scopes.claim"}) {
+      Map<String, Object> claimSetting = validationOnlySettings();
+      claimSetting.put(key, "sub");
+      assertTrue(expectThrows(IllegalArgumentException.class, () -> handler(claimSetting)).getMessage()
+          .contains(key), key);
+    }
   }
 
   @Test

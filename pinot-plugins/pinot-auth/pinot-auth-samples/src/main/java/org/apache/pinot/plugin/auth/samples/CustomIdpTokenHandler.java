@@ -70,12 +70,19 @@ import org.slf4j.LoggerFactory;
 ///    unavailable and the request is refused (never let through). With `validation.active.field` the response must
 ///    also carry `true` in that field (RFC 7662 introspection style).
 /// 4. **Look up the user** (`userinfo.url`, then `groups.url`), with the same answer handling.
-/// 5. **Map** the user, groups and scopes from the responses (paths `user.field`, `groups.field`, `scopes.field`) or,
-///    when a response does not have them, from the token claims (`user.claim`, `groups.claim`, `scopes.claim`).
+/// 5. **Map** the user, groups and scopes from the responses (paths `user.field`, `groups.field`, `scopes.field`) and,
+///    only when the signature was checked locally, from the token claims (`user.claim`, `groups.claim`,
+///    `scopes.claim`).
 ///
 /// At least one of `hmac.secret.alias` and `validation.url` is required, so a token is never accepted on its unverified
-/// content. Results are cached by the router per token (see `cache.ttl.seconds` on the handler), so the provider is
-/// called once per token per cache period, not once per query.
+/// content. Without `hmac.secret.alias` nothing is taken from the token's claims: they are readable and editable by
+/// anyone who holds the token, and a provider that confirms a token by its session id (`sid`, `tid`) without checking
+/// the signature again would still confirm a copy whose `sub` or `groups` was changed. In that set-up the user, groups
+/// and scopes come only from the provider's answers and no claims are passed on to identity mapping and audit:
+/// `user.field` is required and `user.claim`, `groups.claim` and `scopes.claim` are refused at start. The claims are
+/// still checked (`exp`, `nbf`, `iat`, `required.claims`) as those checks can only refuse a token. Results are cached
+/// by the router per token (see `cache.ttl.seconds` on the handler), so the provider is called once per token per
+/// cache period, not once per query.
 ///
 /// Settings (under `pinot.auth.oauth2.handler.<name>.`; secrets only as aliases in the credential store):
 ///
@@ -96,7 +103,7 @@ import org.slf4j.LoggerFactory;
 /// | `client.id`, `client.secret.alias` | | Pinot's client credentials for the provider API (Basic, `form` style) |
 /// | `userinfo.url` | | GET with the token (`provider.auth.scheme`); response used for user / groups / scopes |
 /// | `groups.url` | | GET with the token (`provider.auth.scheme`); response used for groups |
-/// | `user.field` / `user.claim` | / `sub` | dotted path in the responses / claim in the token |
+/// | `user.field` / `user.claim` | / `sub` | path in the responses / claim in the token (claims: see above) |
 /// | `groups.field` / `groups.claim` | / `groups` | same for groups (array or comma / space separated string) |
 /// | `scopes.field` / `scopes.claim` | / `scope` | same for scopes |
 /// | `expires.field` | | response field with the expiry in epoch seconds (opaque tokens) |
@@ -219,6 +226,19 @@ public class CustomIdpTokenHandler implements OAuthTokenHandler {
     if (_acceptOpaque && _validationUrl == null) {
       throw new IllegalArgumentException("Handler " + _name + ": accept.opaque needs validation.url");
     }
+    if (_secret == null) {
+      // Without a local signature check the claims are whatever the client wrote: identity must come from the provider
+      for (String key : new String[]{"user.claim", "groups.claim", "scopes.claim"}) {
+        if (optional(config, key) != null) {
+          throw new IllegalArgumentException("Handler " + _name + ": " + key + " reads the token's claims, which are "
+              + "not verified without hmac.secret.alias; take the value from the provider's answer instead");
+        }
+      }
+      if (_userField == null) {
+        throw new IllegalArgumentException("Handler " + _name + ": without hmac.secret.alias the user must come from "
+            + "the identity provider's answer; set user.field");
+      }
+    }
     LOGGER.info("Custom token handler {} ready: issuer={}, local signature check={}, validation call={}, user-info "
         + "call={}, groups call={}", _name, _issuer, _secret != null, _validationUrl != null, _userInfoUrl != null,
         _groupsUrl != null);
@@ -263,28 +283,34 @@ public class CustomIdpTokenHandler implements OAuthTokenHandler {
     }
     Map<String, Object> groupsResponse = _groupsUrl != null ? callProvider(_groupsUrl, token, "groups") : null;
 
-    // Step 5: map
+    // Step 5: map. Claims are identity only when their signature was checked here: a provider that confirms a token by
+    // its session id would also confirm a copy of it with another sub or groups
+    boolean claimsVerified = jwt != null && _secret != null;
     String user = firstString(responses, _userField);
-    if (user == null) {
+    if (user == null && claimsVerified) {
       user = JsonMapping.getString(claims, _userClaim);
     }
     if (user == null || user.trim().isEmpty()) {
-      throw reject("no user in the identity provider's answer or the token");
+      throw reject(claimsVerified ? "no user in the identity provider's answer or the token"
+          : "no user in the identity provider's answer");
     }
     Set<String> groups = new LinkedHashSet<>();
     if (groupsResponse != null && _groupsField != null) {
       groups.addAll(JsonMapping.getStrings(groupsResponse, _groupsField));
     }
     groups.addAll(allStrings(responses, _groupsField));
-    groups.addAll(JsonMapping.getStrings(claims, _groupsClaim));
     Set<String> scopes = new LinkedHashSet<>(allStrings(responses, _scopesField));
-    scopes.addAll(JsonMapping.getStrings(claims, _scopesClaim));
+    if (claimsVerified) {
+      groups.addAll(JsonMapping.getStrings(claims, _groupsClaim));
+      scopes.addAll(JsonMapping.getStrings(claims, _scopesClaim));
+    }
 
     if (expiresAt == null) {
       expiresAt = opaqueExpiry(responses, now);
     }
-    // Attributes go to audit and identity mapping: claims and the mapped user, never the token itself
-    Map<String, Object> attributes = new LinkedHashMap<>(claims);
+    // Attributes go to audit and identity mapping (which may make a service account of an attribute value), never the
+    // token itself: the claims when verified, otherwise none. EDIT HERE to pass on fields of the provider's answers.
+    Map<String, Object> attributes = claimsVerified ? new LinkedHashMap<>(claims) : new LinkedHashMap<>();
     attributes.put("handler", _name);
     return new TokenIdentity(user.trim(), groups, scopes, expiresAt, _issuer, attributes);
   }
