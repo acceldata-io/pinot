@@ -112,7 +112,9 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 ///
 /// Referrals: `referral` = `ignore` (default) keeps the entries of the server asked and drops search references (Active
 /// Directory returns them for its other partitions on a search from the domain root); `follow` chases them (the
-/// referred servers must be reachable with the same credentials and transport settings).
+/// referred servers must be reachable with the same credentials; with LDAPS or StartTLS they must be `ldaps://`
+/// servers, whose certificates are checked like the configured servers' (`truststore.path`); an `ldap://` referral
+/// fails, as JNDI would bind there without StartTLS, sending the password in clear text).
 ///
 /// DN settings (`bind.dn`, `user.search.base`, `group.search.base`, `user.dn.pattern`) are checked when the role
 /// starts. Pinot's configuration treats `,` as a list separator and drops the backslash of `\,`, so a comma inside a
@@ -338,6 +340,15 @@ final class LdapDirectory {
       // An empty password makes a "simple" bind unauthenticated, which servers accept: never send one
       throw new InvalidCredentialsException("empty password");
     }
+    // Every connection of this sign-in, also those JNDI opens during a search to follow a referral, gets the
+    // truststore's factory; the contexts do not outlive this call
+    try (LdapSocketFactory.Scope ignored = trustScope()) {
+      return authenticateInScope(login, password);
+    }
+  }
+
+  private User authenticateInScope(String login, char[] password)
+      throws InvalidCredentialsException, DirectoryUnavailableException {
     if (_bindMode == BindMode.SEARCH) {
       LdapContext service = openBindAccount();
       try {
@@ -665,9 +676,9 @@ final class LdapDirectory {
     env.put(Context.REFERRAL, _followReferrals ? "follow" : "ignore");
     env.put("com.sun.jndi.ldap.connect.timeout", Integer.toString(_connectTimeoutMs));
     env.put("com.sun.jndi.ldap.read.timeout", Integer.toString(_readTimeoutMs));
-    // The truststore's factory for LDAPS connections; StartTLS gets it when the TLS layer is negotiated
-    boolean ldapsFactory = _ldaps && _sslFactory != null;
-    if (ldapsFactory) {
+    // The truststore's factory (#trustScope) for LDAPS connections, and with StartTLS for the connections JNDI opens
+    // to follow referrals (see LdapSocketFactory); StartTLS itself gets it when TLS is negotiated
+    if ((_ldaps && _sslFactory != null) || _startTls) {
       env.put("java.naming.ldap.factory.socket", LdapSocketFactory.class.getName());
     }
     if (pooled && !_startTls) {
@@ -680,12 +691,12 @@ final class LdapDirectory {
     } else {
       env.put(Context.SECURITY_AUTHENTICATION, "none");
     }
-    if (ldapsFactory) {
-      LdapSocketFactory.set(_sslFactory);
-    }
     LdapContext context = null;
-    try {
-      context = new InitialLdapContext(env, null);
+    try (LdapSocketFactory.Scope ignored = trustScope()) {
+      // StartTLS: the connection to the server is plain until TLS is negotiated over it
+      try (LdapSocketFactory.Scope plain = _startTls ? LdapSocketFactory.plainConnections() : () -> { }) {
+        context = new InitialLdapContext(env, null);
+      }
       if (_startTls) {
         StartTlsResponse tls = (StartTlsResponse) context.extendedOperation(new StartTlsRequest());
         // JNDI's timeouts do not cover the TLS handshake: a server that stalls in it would hold this thread
@@ -713,9 +724,13 @@ final class LdapDirectory {
     } catch (NamingException e) {
       close(context);
       throw unavailable("connecting to " + String.join(", ", _urls), e);
-    } finally {
-      LdapSocketFactory.clear();
     }
+  }
+
+  /// Sets the truststore's factory (none: the JVM's default trust store) for the TLS connections JNDI opens in this
+  /// thread, also to follow referrals (see [LdapSocketFactory]).
+  private LdapSocketFactory.Scope trustScope() {
+    return _ldaps || _startTls ? LdapSocketFactory.use(_sslFactory) : () -> { };
   }
 
   private char[] secret(String alias) {
