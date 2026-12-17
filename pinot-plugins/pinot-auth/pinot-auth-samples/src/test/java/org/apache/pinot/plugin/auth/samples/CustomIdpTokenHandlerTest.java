@@ -22,6 +22,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.pinot.plugin.auth.samples.support.Jwts;
@@ -364,6 +365,32 @@ public class CustomIdpTokenHandlerTest {
     Map<String, Object> noIssuer = localSettings();
     noIssuer.remove("issuer");
     expectThrows(IllegalArgumentException.class, () -> handler(noIssuer));
+  }
+
+  /// A required claim that is an array (e.g. `amr`, `aud`, `groups`) must contain the required value; a scalar must
+  /// equal it, as before. Objects, empty arrays and arrays without the value are refused.
+  @Test
+  public void testRequiredClaimInAnArray() {
+    Map<String, Object> settings = localSettings();
+    settings.put("required.claims", "sid,amr=mfa,aud=pinot,version=4.0,roles");
+    CustomIdpTokenHandler handler = handler(settings);
+    String base = claims(ISSUER, NOW - 30, NOW + 3600);
+    String accepted = base.replace("}", ",\"amr\":[\"pwd\",\"mfa\"],\"aud\":[\"other\",\"pinot\"],"
+        + "\"roles\":[\"analyst\"]}");
+    assertEquals(handler.validate(token("HS512", SECRET, accepted)).getUser(), "3008d505-0000-4000-8000-000000000002");
+    // A one-value audience as a plain string still matches
+    String scalarAudience = base.replace("}", ",\"amr\":[\"mfa\"],\"aud\":\"pinot\",\"roles\":[\"a\"]}");
+    assertEquals(handler.validate(token("HS512", SECRET, scalarAudience)).getUser(),
+        "3008d505-0000-4000-8000-000000000002");
+    for (String refused : List.of(
+        "\"amr\":[\"pwd\"],\"aud\":[\"pinot\"],\"roles\":[\"a\"]",
+        "\"amr\":[\"mfa\"],\"aud\":[],\"roles\":[\"a\"]",
+        "\"amr\":[\"mfa\"],\"aud\":{\"pinot\":true},\"roles\":[\"a\"]",
+        "\"amr\":[\"mfa\"],\"aud\":\"[other, pinot]\",\"roles\":[\"a\"]",
+        "\"amr\":[\"mfa\"],\"aud\":[\"pinot\"],\"roles\":[]")) {
+      assertRejected(handler, token("HS512", SECRET, base.replace("}", "," + refused + "}")),
+          "does not have the required value");
+    }
   }
 
   private static void assertRejected(CustomIdpTokenHandler handler, String token, String reason) {

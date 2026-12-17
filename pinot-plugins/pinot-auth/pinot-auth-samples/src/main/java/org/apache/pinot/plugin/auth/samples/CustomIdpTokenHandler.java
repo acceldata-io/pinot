@@ -25,6 +25,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -64,7 +65,8 @@ import org.slf4j.LoggerFactory;
 ///    call alone.
 /// 2. **Verify locally.** The `alg` must be in `algorithms`; with `hmac.secret.alias` the signature is checked with the
 ///    secret from Pinot's credential store; `exp` is required and checked with `clock.skew.seconds`, as are `nbf` and
-///    `iat` when present; `required.claims` entries (`name` must be present, `name=value` must match) are enforced.
+///    `iat` when present; `required.claims` entries (`name` must be present, `name=value` must match; an array claim
+///    must contain the value) are enforced.
 /// 3. **Validate remotely** (`validation.url`). The token is sent to the provider, which answers 2xx for a live token
 ///    and 400 / 401 / 403 for a bad one; any other answer, a timeout or a connection failure means the provider is
 ///    unavailable and the request is refused (never let through). With `validation.active.field` the response must
@@ -93,7 +95,7 @@ import org.slf4j.LoggerFactory;
 /// | `hmac.secret.alias` | | credential-store alias of the shared signing secret |
 /// | `hmac.previous.secret.alias` | | alias of the previous secret, also accepted while the provider rotates |
 /// | `clock.skew.seconds` | `60` | tolerance for `exp`, `nbf`, `iat` |
-/// | `required.claims` | | comma list of `name` or `name=value` |
+/// | `required.claims` | | comma list of `name` or `name=value` (an array claim must contain the value) |
 /// | `accept.opaque` | `false` | also accept non-JWT tokens, validated by `validation.url` only |
 /// | `opaque.ttl.seconds` | `300` | lifetime for an opaque token when the response has no expiry |
 /// | `validation.url` | | provider API that confirms the token |
@@ -346,12 +348,40 @@ public class CustomIdpTokenHandler implements OAuthTokenHandler {
       throw reject("issued in the future (iat)");
     }
     for (Map.Entry<String, String> required : _requiredClaims.entrySet()) {
-      String value = JsonMapping.getString(claims, required.getKey());
-      if (value == null || (!required.getValue().isEmpty() && !required.getValue().equals(value))) {
+      if (!hasRequiredValue(claims, required.getKey(), required.getValue())) {
         throw reject("claim '" + required.getKey() + "' is missing or does not have the required value");
       }
     }
     return expiresAt;
+  }
+
+  /// A `required.claims` entry: a scalar claim must equal the value, an array claim (e.g. `aud`, `groups`, `amr`)
+  /// must contain it; with no value, the claim must be present and not empty. Objects never match.
+  static boolean hasRequiredValue(Map<String, Object> claims, String name, String requiredValue) {
+    Object claim = JsonMapping.get(claims, name);
+    if (claim instanceof Collection) {
+      for (Object item : (Collection<?>) claim) {
+        String value = scalar(item);
+        if (value != null && (requiredValue.isEmpty() || requiredValue.equals(value))) {
+          return true;
+        }
+      }
+      return false;
+    }
+    String value = scalar(claim);
+    return value != null && (requiredValue.isEmpty() || requiredValue.equals(value));
+  }
+
+  /// A string, number or boolean as text; `null` for anything else and for an empty string.
+  @Nullable
+  private static String scalar(@Nullable Object value) {
+    if (value instanceof String) {
+      return ((String) value).isEmpty() ? null : (String) value;
+    }
+    if (value instanceof Number || value instanceof Boolean) {
+      return String.valueOf(value);
+    }
+    return null;
   }
 
   private Map<String, Object> callValidation(String token) {
