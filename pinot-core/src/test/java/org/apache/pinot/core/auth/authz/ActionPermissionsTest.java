@@ -84,6 +84,29 @@ public class ActionPermissionsTest {
     assertNull(ActionPermissions.get(TargetType.TABLE, Actions.Cluster.CREATE_USER));
   }
 
+  /// Logs (they hold query text) and cluster and component configurations are told apart from metadata reads: Ranger
+  /// by the `manage_cluster_config` access type, native rules by `ADMIN`, which `READ` does not grant.
+  @Test
+  public void testClusterConfigAndLogsNeedAdmin()
+      throws IllegalAccessException {
+    for (String action : List.of(Actions.Cluster.GET_LOG_FILE, Actions.Cluster.GET_LOGGER,
+        Actions.Cluster.GET_APP_CONFIG, Actions.Cluster.GET_CLUSTER_CONFIG, Actions.Cluster.GET_ADMIN_INFO,
+        Actions.Cluster.GET_GROOVY_STATIC_ANALYZER_CONFIG, Actions.Cluster.UPDATE_LOGGER,
+        Actions.Cluster.UPDATE_CLUSTER_CONFIG, Actions.Cluster.DELETE_CLUSTER_CONFIG,
+        Actions.Cluster.UPDATE_GROOVY_STATIC_ANALYZER_CONFIG, Actions.Cluster.DEBUG_RESOURCE_USAGE)) {
+      assertRequirement(TargetType.CLUSTER, action, Permission.ADMIN, "manage_cluster_config");
+    }
+    // And every other action Ranger maps to manage_cluster_config, so a new one cannot be readable with READ
+    for (Field field : Actions.Cluster.class.getFields()) {
+      if (Modifier.isStatic(field.getModifiers()) && field.getType() == String.class) {
+        ActionPermissions.Requirement requirement = ActionPermissions.get(TargetType.CLUSTER, (String) field.get(null));
+        if ("manage_cluster_config".equals(requirement.getAccessType())) {
+          assertEquals(requirement.getPermission(), Permission.ADMIN, field.getName());
+        }
+      }
+    }
+  }
+
   private static void assertRequirement(TargetType targetType, String action, Permission permission,
       String accessType) {
     ActionPermissions.Requirement requirement = ActionPermissions.get(targetType, action);
