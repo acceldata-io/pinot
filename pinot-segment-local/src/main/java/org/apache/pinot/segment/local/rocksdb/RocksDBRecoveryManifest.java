@@ -69,6 +69,8 @@ public final class RocksDBRecoveryManifest {
       return _id;
     }
 
+    /// Number of PRIMARY entries that point at this segment. PREVIOUS entries are excluded because the PREVIOUS
+    /// column family is cleared on recovery, and restoring their references would keep a retired segment pinned.
     public long getRefCount() {
       return _refCount;
     }

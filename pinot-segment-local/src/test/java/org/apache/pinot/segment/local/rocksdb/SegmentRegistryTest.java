@@ -60,6 +60,43 @@ public class SegmentRegistryTest {
   }
 
   @Test
+  public void testPrimaryRefsAreTrackedSeparatelyFromPreviousRefs() {
+    SegmentRegistry registry = new SegmentRegistry();
+    IndexSegment segment = mock(IndexSegment.class);
+    int id = registry.getOrAssignId(segment);
+    registry.addRef(id);
+    registry.addRef(id);
+    registry.addPreviousRef(id);
+    assertEquals(registry.getRefCount(id), 3);
+    assertEquals(registry.getPrimaryRefCount(id), 2);
+
+    registry.retire(segment);
+    // PREVIOUS entries are dropped on recovery, so restoring only the PRIMARY count lets the segment release as soon
+    // as its primary entries are gone.
+    registry.removePreviousRef(id);
+    registry.removeRef(id);
+    assertSame(registry.getSegment(id), segment);
+    registry.removeRef(id);
+    assertNull(registry.getSegment(id));
+    assertEquals(registry.getNumRetired(), 0);
+
+    // bind() restores the PRIMARY count as the total, since the manifest no longer carries PREVIOUS references.
+    SegmentRegistry recovered = new SegmentRegistry();
+    IndexSegment bound = mock(IndexSegment.class);
+    recovered.bind(bound, 5, 2);
+    assertEquals(recovered.getRefCount(5), 2);
+    assertEquals(recovered.getPrimaryRefCount(5), 2);
+    recovered.addPreviousRef(5);
+    assertEquals(recovered.getRefCount(5), 3);
+    assertEquals(recovered.getPrimaryRefCount(5), 2);
+    recovered.retire(bound);
+    recovered.removePreviousRef(5);
+    recovered.removeRef(5);
+    recovered.removeRef(5);
+    assertNull(recovered.getSegment(5));
+  }
+
+  @Test
   public void testIdsArePerObjectAndNeverReused() {
     SegmentRegistry registry = new SegmentRegistry();
     IndexSegment first = mock(IndexSegment.class);

@@ -257,11 +257,11 @@ public class PrimaryKeyLocationStore implements AutoCloseable {
     byte[] currentValue = _store.get(PREVIOUS, key);
     byte[] value = encode(location);
     _store.put(PREVIOUS, key, value);
-    addRef(value);
+    _segmentRegistry.addPreviousRef(MetadataCodec.decodeSegmentId(value));
     if (currentValue == null) {
       _numPreviousKeys.incrementAndGet();
     } else {
-      removeRef(currentValue);
+      _segmentRegistry.removePreviousRef(MetadataCodec.decodeSegmentId(currentValue));
     }
   }
 
@@ -270,7 +270,7 @@ public class PrimaryKeyLocationStore implements AutoCloseable {
     if (currentValue != null) {
       _store.delete(PREVIOUS, key);
       _numPreviousKeys.decrementAndGet();
-      removeRef(currentValue);
+      _segmentRegistry.removePreviousRef(MetadataCodec.decodeSegmentId(currentValue));
     }
   }
 
@@ -287,6 +287,8 @@ public class PrimaryKeyLocationStore implements AutoCloseable {
         }
       }
     }
+    // A recovered store does not know how many previous keys it held, and decrementing from 0 would go negative.
+    _numPreviousKeys.set(0);
   }
 
   /// Signals running scans to stop early so that close/shutdown is not blocked.

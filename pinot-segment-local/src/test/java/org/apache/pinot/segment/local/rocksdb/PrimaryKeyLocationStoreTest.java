@@ -146,6 +146,22 @@ public class PrimaryKeyLocationStoreTest {
   }
 
   @Test
+  public void testManifestRefCountExcludesPreviousEntries() {
+    IndexSegment segment = mock(IndexSegment.class);
+    int id = _store.getSegmentRegistry().getOrAssignId(segment);
+    _store.put(key("k"), new Location(segment, 0, 1L));
+    // Previous locations are dropped on recovery, so their references must not be restored from the manifest.
+    _store.putPrevious(key("k"), new Location(segment, 1, 2L));
+    assertEquals(_store.getSegmentRegistry().getRefCount(id), 2);
+    assertEquals(_store.getSegmentRegistry().getPrimaryRefCount(id), 1);
+
+    _store.clearPrevious();
+    assertEquals(_store.getNumPreviousKeys(), 0);
+    assertEquals(_store.getSegmentRegistry().getRefCount(id), 1);
+    assertEquals(_store.getSegmentRegistry().getPrimaryRefCount(id), 1);
+  }
+
+  @Test
   public void testPurgeUnboundKeysRemovesStaleAndUndecodableValues() {
     IndexSegment bound = mock(IndexSegment.class);
     IndexSegment unbound = mock(IndexSegment.class);

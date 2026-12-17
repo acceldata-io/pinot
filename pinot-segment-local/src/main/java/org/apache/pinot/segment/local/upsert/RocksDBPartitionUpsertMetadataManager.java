@@ -250,7 +250,7 @@ public class RocksDBPartitionUpsertMetadataManager extends BasePartitionUpsertMe
           return;
         }
         int id = _store.getSegmentRegistry().getId(segment);
-        long refCount = id >= 0 ? _store.getSegmentRegistry().getRefCount(id) : 0;
+        long refCount = id >= 0 ? _store.getSegmentRegistry().getPrimaryRefCount(id) : 0;
         segments.put(segment.getSegmentName(), new RocksDBRecoveryManifest.Segment(crc, id, refCount));
       }
       int nextId = _store.getSegmentRegistry().getNextId();
