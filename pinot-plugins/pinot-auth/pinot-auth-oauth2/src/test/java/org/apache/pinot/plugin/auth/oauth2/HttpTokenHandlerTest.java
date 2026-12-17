@@ -235,6 +235,80 @@ public class HttpTokenHandlerTest {
     assertRejected(handler, "t4", "no user");
   }
 
+  private static String validWith(String extraField) {
+    return valid(NOW + 600).replace("{\"valid\":true,", "{" + extraField + ",");
+  }
+
+  /// A `!=` condition on a field the answer does not carry (or carries as null) refuses the token: a missing path
+  /// never meets the condition.
+  @Test
+  public void testConditionOnMissingPathFailsClosed() {
+    Map<String, Object> settings = settings();
+    settings.put("success.condition", "$.revoked != true");
+    HttpTokenHandler handler = handler(settings);
+    answer("/v1/token/validate", 200, validWith("\"revoked\":false"));
+    assertEquals(handler.validate("not-revoked").getUser(), "alice");
+    answer("/v1/token/validate", 200, validWith("\"revoked\":true"));
+    assertRejected(handler, "revoked", "success.condition");
+    answer("/v1/token/validate", 200, validWith("\"x\":1"));
+    assertRejected(handler, "no-field", "success.condition");
+    answer("/v1/token/validate", 200, validWith("\"revoked\":null"));
+    assertRejected(handler, "null-field", "success.condition");
+
+    settings.put("success.condition", "$.status == 'active'");
+    HttpTokenHandler equals = handler(settings);
+    answer("/v1/token/validate", 200, validWith("\"x\":1"));
+    assertRejected(equals, "eq-no-field", "success.condition");
+  }
+
+  /// The operator is the one outside quotes: `'a!=b'` is the value of an `==` comparison.
+  @Test
+  public void testConditionOperatorInsideQuotedValue() {
+    Map<String, Object> settings = settings();
+    settings.put("success.condition", "$.status == 'a!=b'");
+    HttpTokenHandler handler = handler(settings);
+    answer("/v1/token/validate", 200, validWith("\"status\":\"a!=b\""));
+    assertEquals(handler.validate("match").getUser(), "alice");
+    answer("/v1/token/validate", 200, validWith("\"status\":\"other\""));
+    assertRejected(handler, "other", "success.condition");
+
+    settings.put("success.condition", "$.status != \"x == y\"");
+    HttpTokenHandler notEqual = handler(settings);
+    answer("/v1/token/validate", 200, validWith("\"status\":\"x == y\""));
+    assertRejected(notEqual, "ne-match", "success.condition");
+    answer("/v1/token/validate", 200, validWith("\"status\":\"ok\""));
+    assertEquals(notEqual.validate("ne-other").getUser(), "alice");
+  }
+
+  /// Existing condition forms keep working: bare path, bare or quoted value, with or without spaces.
+  @Test
+  public void testConditionForms() {
+    answer("/v1/token/validate", 200, valid(NOW + 600));
+    for (String condition : List.of("$.valid", "$.valid == true", "$.valid == 'true'", "$.valid==true",
+        "$.valid != false", "$['valid'] == true", "$.data.aud[0] == pinot")) {
+      Map<String, Object> settings = settings();
+      settings.put("success.condition", condition);
+      assertEquals(handler(settings).validate("t-" + condition).getUser(), "alice", condition);
+    }
+    for (String condition : List.of("$.valid == false", "$.data.userId", "$.valid != true")) {
+      Map<String, Object> settings = settings();
+      settings.put("success.condition", condition);
+      assertRejected(handler(settings), "r-" + condition, "success.condition");
+    }
+  }
+
+  /// An invalid condition refuses the start instead of being evaluated in some guessed way.
+  @Test
+  public void testInvalidConditionRefusedAtStart() {
+    for (String condition : List.of("$.a ==", "$.a == 'x", "$.a == b == c", "== x", "$.a[0 == x", "$.a] == x",
+        "$.a == 'x'y'", "$.a != \"x")) {
+      Map<String, Object> settings = settings();
+      settings.put("success.condition", condition);
+      IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> handler(settings));
+      assertTrue(e.getMessage().contains("success.condition"), condition + ": " + e.getMessage());
+    }
+  }
+
   /// The token's audience is checked by default, as for jwt tokens: audiences and map.audience are required unless
   /// require.audience=false.
   @Test
