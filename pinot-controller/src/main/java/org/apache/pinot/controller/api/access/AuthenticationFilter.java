@@ -124,7 +124,17 @@ public class AuthenticationFilter implements ContainerRequestFilter {
       }
     }
     AccessType accessType = extractAccessType(endpointMethod);
-    AccessControlUtils.validatePermission(tableName, accessType, _httpHeaders, endpointUrl, accessControl);
+    String databaseName = extractDatabaseName(endpointMethod, uriInfo.getPathParameters(),
+        uriInfo.getQueryParameters());
+    if (databaseName != null) {
+      // A database endpoint is checked on its database: the cluster-wide check would refuse a principal granted only
+      // that database before the fine-grained check below could evaluate it
+      AccessControlUtils.validateDatabasePermission(databaseName,
+          endpointMethod.getAnnotation(Authorize.class).action(), accessType, _httpHeaders, endpointUrl,
+          accessControl);
+    } else {
+      AccessControlUtils.validatePermission(tableName, accessType, _httpHeaders, endpointUrl, accessControl);
+    }
 
     FineGrainedAuthUtils.validateFineGrainedAuth(endpointMethod, uriInfo, _httpHeaders, accessControl);
   }
@@ -173,8 +183,8 @@ public class AuthenticationFilter implements ContainerRequestFilter {
       return FineGrainedAuthUtils.findRawTargetId(authorize, endpointMethod, pathParameters, queryParameters);
     }
     if (authorize != null && authorize.targetType() == TargetType.DATABASE) {
-      // A database endpoint names no table: the legacy table-scoped check treats it as cluster-wide, and the
-      // database itself is passed to the fine-grained check.
+      // A database endpoint names no table: its coarse check is the database check of the access control
+      // (extractDatabaseName, AccessControl.hasDatabaseAccess).
       return null;
     }
     if (authorize != null && authorize.targetType() == TargetType.CLUSTER) {
@@ -200,6 +210,23 @@ public class AuthenticationFilter implements ContainerRequestFilter {
       }
     }
     return null;
+  }
+
+  /// Resolves the database an endpoint whose [Authorize] targets [TargetType#DATABASE] acts on, or `null` for any
+  /// other endpoint, or when the database parameter is missing or blank (the request is then checked cluster-wide, and
+  /// the fine-grained check refuses it as a bad request). Only the endpoint's declared parameter is read, as for
+  /// tables.
+  @Nullable
+  @VisibleForTesting
+  static String extractDatabaseName(Method endpointMethod, MultivaluedMap<String, String> pathParameters,
+      MultivaluedMap<String, String> queryParameters) {
+    Authorize authorize = endpointMethod.getAnnotation(Authorize.class);
+    if (authorize == null || authorize.targetType() != TargetType.DATABASE) {
+      return null;
+    }
+    String databaseName = FineGrainedAuthUtils.findRawTargetId(authorize, endpointMethod, pathParameters,
+        queryParameters);
+    return StringUtils.isBlank(databaseName) ? null : databaseName.trim();
   }
 
   @Nullable

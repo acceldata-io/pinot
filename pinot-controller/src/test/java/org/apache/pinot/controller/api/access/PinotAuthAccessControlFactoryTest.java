@@ -105,6 +105,29 @@ public class PinotAuthAccessControlFactoryTest extends ControllerTest {
   }
 
   @Test
+  public void testDatabaseEndpointsAreAuthorizedOnTheDatabase() {
+    String url = _controllerBaseApiUrl + "/databases/db1?dryRun=true";
+    // Both checks of the filter ask the authorizer about the database and the endpoint's action (for Ranger: the
+    // database resource and manage_database), never about the cluster
+    assertStatus(403, () -> sendDeleteRequest(url, bearer("alice")));
+    assertEquals(TestAuth.Authorizer.SEEN, List.of("alice DeleteDatabase on db1"));
+    TestAuth.Authorizer.ALLOWED.add("alice DeleteDatabase on db1");
+    assertOk(() -> sendDeleteRequest(url, bearer("alice")));
+    assertEquals(TestAuth.Authorizer.SEEN, List.of("alice DeleteDatabase on db1", "alice DeleteDatabase on db1",
+        "alice DeleteDatabase on db1"));
+    // A grant on the database is not one on another database
+    assertStatus(403, () -> sendDeleteRequest(_controllerBaseApiUrl + "/databases/db2?dryRun=true", bearer("alice")));
+    // Quotas: the read and the change are checked as such on the database
+    Map<String, String> headers = Map.of("Authorization", "Bearer alice", "database", "db1");
+    TestAuth.Authorizer.SEEN.clear();
+    assertStatus(403, () -> sendGetRequest(_controllerBaseApiUrl + "/databases/db1/quotas", headers));
+    assertStatus(403, () -> sendPostRequest(_controllerBaseApiUrl + "/databases/db1/quotas?maxQueriesPerSecond=5",
+        null, headers));
+    assertEquals(TestAuth.Authorizer.SEEN, List.of("alice GetDatabaseQuota on db1",
+        "alice UpdateDatabaseQuota on db1"));
+  }
+
+  @Test
   public void testUiWorkflowAndSignInCheck()
       throws IOException {
     // OAuth 2.0: no password prompt in the UI

@@ -78,6 +78,34 @@ public final class AccessControlUtils {
         Response.Status.FORBIDDEN);
   }
 
+  /**
+   * Validate permission for an endpoint that acts on one database (its {@code @Authorize} targets the database).
+   *
+   * @param databaseName the database the endpoint acts on
+   * @param action the endpoint's fine-grained database action
+   * @param accessType type of the access
+   * @param httpHeaders HTTP headers containing requester identity required by access control object
+   * @param endpointUrl the request url for which this access control is called
+   * @param accessControl AccessControl object which does the actual validation
+   */
+  public static void validateDatabasePermission(String databaseName, String action, AccessType accessType,
+      @Nullable HttpHeaders httpHeaders, String endpointUrl, AccessControl accessControl) {
+    String userMessage = String.format("%s '%s' for database '%s'", accessType, endpointUrl, databaseName);
+    try {
+      if (accessControl.hasDatabaseAccess(databaseName, action, accessType, httpHeaders, endpointUrl)) {
+        return;
+      }
+    } catch (WebApplicationException exception) {
+      throw exception;
+    } catch (Throwable t) {
+      // As in validatePermission: log classpath conflicts (NoSuchMethodError) instead of a silent 500
+      throw new ControllerApplicationException(LOGGER,
+          "Caught exception while validating permission for " + userMessage, Response.Status.INTERNAL_SERVER_ERROR, t);
+    }
+    throw new ControllerApplicationException(LOGGER, "Permission is denied for " + userMessage,
+        Response.Status.FORBIDDEN);
+  }
+
   private static String getUserMessage(String tableName, AccessType accessType, String endpointUrl) {
     if (StringUtils.isBlank(tableName)) {
       return String.format("%s '%s'", accessType, endpointUrl);

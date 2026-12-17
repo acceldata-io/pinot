@@ -43,6 +43,7 @@ import org.apache.pinot.controller.api.resources.LLCSegmentCompletionHandlers;
 import org.apache.pinot.controller.api.resources.PinotBrokerRestletResource;
 import org.apache.pinot.controller.api.resources.PinotControllerLogger;
 import org.apache.pinot.controller.api.resources.PinotControllerPeriodicTaskRestletResource;
+import org.apache.pinot.controller.api.resources.PinotDatabaseRestletResource;
 import org.apache.pinot.controller.api.resources.PinotInstanceRestletResource;
 import org.apache.pinot.controller.api.resources.PinotQueryResource;
 import org.apache.pinot.controller.api.resources.PinotTableRestletResource;
@@ -167,6 +168,35 @@ public class AuthenticationFilterTest {
 
     pathParams.remove("materializedViewTableName");
     assertNull(AuthenticationFilter.extractTableName(customTableParamMethod, pathParams, queryParams));
+  }
+
+  /// Database endpoints resolve the database they act on, so the coarse check is made on it; any other endpoint
+  /// resolves none, whatever the caller appends.
+  @Test
+  public void testDatabaseEndpointsResolveTheirDatabase()
+      throws Exception {
+    MultivaluedMap<String, String> pathParams = new MultivaluedHashMap<>();
+    MultivaluedMap<String, String> queryParams = new MultivaluedHashMap<>();
+    Method delete =
+        PinotDatabaseRestletResource.class.getMethod("deleteTablesInDatabase", String.class, boolean.class);
+    Method quotas =
+        PinotDatabaseRestletResource.class.getMethod("getDatabaseQuota", String.class, HttpHeaders.class);
+    pathParams.putSingle("databaseName", " db1 ");
+    assertEquals(AuthenticationFilter.extractDatabaseName(delete, pathParams, queryParams), "db1");
+    assertEquals(AuthenticationFilter.extractDatabaseName(quotas, pathParams, queryParams), "db1");
+    // Missing or blank: no database, the request stays cluster-wide (and the fine-grained check refuses it)
+    pathParams.putSingle("databaseName", " ");
+    assertNull(AuthenticationFilter.extractDatabaseName(delete, pathParams, queryParams));
+    pathParams.clear();
+    assertNull(AuthenticationFilter.extractDatabaseName(delete, pathParams, queryParams));
+    // Not a database endpoint
+    queryParams.putSingle("databaseName", "db1");
+    pathParams.putSingle("databaseName", "db1");
+    assertNull(AuthenticationFilter.extractDatabaseName(
+        PinotDatabaseRestletResource.class.getMethod("listDatabaseNames"), pathParams, queryParams));
+    assertNull(AuthenticationFilter.extractDatabaseName(
+        AuthenticationFilterTest.class.getMethod("methodWithTableAuthorization", String.class), pathParams,
+        queryParams));
   }
 
   /// `@BeanParam` and methods with no parameter annotations declare no query params, so `?tableName=` must not

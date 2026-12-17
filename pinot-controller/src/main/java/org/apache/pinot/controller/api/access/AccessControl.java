@@ -68,6 +68,24 @@ public interface AccessControl extends FineGrainedAccessControl {
     return hasAccess(null, accessType, httpHeaders, endpointUrl);
   }
 
+  /// Return whether the client has permission to an endpoint that acts on one database: one whose
+  /// [org.apache.pinot.core.auth.Authorize] annotation targets [org.apache.pinot.core.auth.TargetType#DATABASE].
+  ///
+  /// The default applies the cluster policy ([#hasAccess(AccessType, HttpHeaders, String)]), as for any request that
+  /// names no table. An access control that can grant a database without the whole cluster overrides it; it must then
+  /// decide on the database itself, never on a narrower scope such as some of its tables.
+  ///
+  /// @param databaseName the database the endpoint acts on
+  /// @param action the endpoint's fine-grained database action ([org.apache.pinot.core.auth.Actions.Database])
+  /// @param accessType type of the access
+  /// @param httpHeaders HTTP headers containing requester identity
+  /// @param endpointUrl the request url for which this access control is called
+  /// @return whether the client has permission
+  default boolean hasDatabaseAccess(String databaseName, String action, AccessType accessType,
+      HttpHeaders httpHeaders, String endpointUrl) {
+    return hasAccess(accessType, httpHeaders, endpointUrl);
+  }
+
   /// Determine whether authentication is required for annotated (controller) endpoints only
   ///
   /// @return `true` if annotated methods are protected only, `false` otherwise
