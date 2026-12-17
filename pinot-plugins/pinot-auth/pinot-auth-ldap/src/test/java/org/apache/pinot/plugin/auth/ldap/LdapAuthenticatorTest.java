@@ -520,6 +520,53 @@ public class LdapAuthenticatorTest {
   }
 
   @Test
+  public void testServiceUsersAreMatchedLikeUserNames()
+      throws Exception {
+    // Pinot user names are lower-cased by default: service.users is compared the same way, whatever its case
+    Map<String, Object> config = ldaps();
+    config.put("service.users", " Alice ");
+    PinotPrincipal alice = authenticator(config).authenticate(basic("alice", ALICE_PASSWORD));
+    assertEquals(alice.getUser(), "alice");
+    assertTrue(alice.isServiceAccount());
+    assertTrue(authenticator(config).authenticate(basic("ALICE", ALICE_PASSWORD)).isServiceAccount());
+    // With user.name.lowercase=false names keep their case, and so does service.users
+    config.put("user.name.lowercase", "false");
+    assertFalse(authenticator(config).authenticate(basic("alice", ALICE_PASSWORD)).isServiceAccount());
+    config.put("service.users", "alice");
+    assertTrue(authenticator(config).authenticate(basic("alice", ALICE_PASSWORD)).isServiceAccount());
+
+    // Pinot's own service account (checked locally, the directory unreachable): same rule
+    int closed;
+    try (ServerSocket socket = new ServerSocket(0)) {
+      closed = socket.getLocalPort();
+    }
+    Map<String, Object> local = ldaps();
+    local.put("connect.timeout.ms", "1000");
+    local.put("urls", "ldaps://localhost:" + closed);
+    local.put("service.users", "ALICE");
+    local.put("service.token.alias", "ldap.service.token");
+    String token = "Basic " + Base64.getEncoder().encodeToString(("Alice:" + ALICE_PASSWORD).getBytes(
+        StandardCharsets.UTF_8));
+    SecretResolver secrets = alias -> alias.equals("ldap.service.token") ? token.toCharArray() : SECRETS.resolve(alias);
+    LdapAuthenticator authenticator = new LdapAuthenticator();
+    authenticator.init(new PinotConfiguration(local), secrets);
+    PinotPrincipal service = authenticator.authenticate(basic("alice", ALICE_PASSWORD));
+    assertEquals(service.getUser(), "alice");
+    assertTrue(service.isServiceAccount());
+    assertEquals(authenticator.authenticate(basic("Alice", ALICE_PASSWORD)).getUser(), "alice");
+    assertRefused(authenticator, basic("alice", "not-the-service-password"), "Directory unavailable");
+    // Case-sensitive names: the token's user must be listed exactly, and the sign-in must use that name
+    local.put("user.name.lowercase", "false");
+    expectThrows(IllegalArgumentException.class,
+        () -> new LdapAuthenticator().init(new PinotConfiguration(local), secrets));
+    local.put("service.users", "Alice");
+    LdapAuthenticator caseSensitive = new LdapAuthenticator();
+    caseSensitive.init(new PinotConfiguration(local), secrets);
+    assertEquals(caseSensitive.authenticate(basic("Alice", ALICE_PASSWORD)).getUser(), "Alice");
+    assertRefused(caseSensitive, basic("alice", ALICE_PASSWORD), "Directory unavailable");
+  }
+
+  @Test
   public void testOwnServiceAccountWithoutTheDirectory()
       throws Exception {
     int closed;
