@@ -127,6 +127,25 @@ public class JsonAsyncHttpPinotClientTransportTest implements HttpHandler {
     assertEquals(_authorizations, List.of("Bearer tok-1", "Bearer tok-2"));
   }
 
+  /// Header names are case-insensitive: a supplied `Authorization` replaces a fixed `authorization` (e.g. from the
+  /// `headers.authorization` connection property) instead of being sent as a second Authorization header.
+  @Test
+  public void suppliedHeaderReplacesFixedHeaderOfAnyCase() {
+    JsonAsyncHttpPinotClientTransportFactory factory = new JsonAsyncHttpPinotClientTransportFactory();
+    factory.setHeaders(Map.of("authorization", "Basic YWRtaW46YWRtaW4=", "X-Tenant", "t1"));
+    factory.setHeadersSupplier(() -> Map.of("Authorization", "Bearer tok-1"));
+    JsonAsyncHttpPinotClientTransport transport = (JsonAsyncHttpPinotClientTransport) factory.buildTransport();
+    transport.executeQuery("localhost:" + _dummyServer.getAddress().getPort(), "select * from planets");
+    assertEquals(_authorizations, List.of("Bearer tok-1"));
+
+    Map<String, String> headers = ConnectionUtils.combine(Map.of("AUTHORIZATION", "Basic x", "X-Tenant", "t1"),
+        () -> Map.of("authorization", "Bearer y")).get();
+    assertEquals(headers, Map.of("authorization", "Bearer y", "X-Tenant", "t1"));
+    // Without supplied headers the fixed ones are sent as they are
+    assertEquals(ConnectionUtils.combine(Map.of("authorization", "Basic x"), Map::of).get(),
+        Map.of("authorization", "Basic x"));
+  }
+
   @Test
   public void headersSupplierFromConnectionProperties() {
     Properties properties = new Properties();
@@ -338,8 +357,9 @@ public class JsonAsyncHttpPinotClientTransportTest implements HttpHandler {
     // Capture request details for verification
     _requestPath = exchange.getRequestURI().toString();
     _requestMethod = exchange.getRequestMethod();
-    String authorization = exchange.getRequestHeaders().getFirst("Authorization");
-    _authorizations.add(authorization == null ? "" : authorization);
+    // Every Authorization header of the request, so that a duplicate shows up
+    List<String> authorization = exchange.getRequestHeaders().get("Authorization");
+    _authorizations.add(authorization == null ? "" : String.join(" | ", authorization));
 
     // Capture request body for POST requests
     if ("POST".equals(_requestMethod)) {
