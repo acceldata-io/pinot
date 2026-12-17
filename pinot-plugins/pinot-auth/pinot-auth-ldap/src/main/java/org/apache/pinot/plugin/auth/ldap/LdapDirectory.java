@@ -61,13 +61,16 @@ import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManagerFactory;
 import org.apache.pinot.plugin.auth.spi.SecretResolver;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 
 /// Connections to the directory of the `ldap` method, with the JDK's JNDI LDAP provider: transport security,
 /// failover, timeouts and the two ways of checking a user's password.
 ///
 /// - Transport: every URL must be `ldaps://`, or `ldap://` with `start.tls=true`; plain `ldap://` without StartTLS is
-///   refused unless `allow.insecure=true` (tests only), because the user's password is sent in the bind. Server
+///   refused unless `allow.insecure=true` (tests only, logged as a warning at start), because the user's password is
+///   sent in the bind. Server
 ///   certificates are checked against `truststore.path` (type `truststore.type`, default PKCS12, password from the
 ///   credential store alias `truststore.password.alias`) or the JVM's default trust store, and the host name must match
 ///   the certificate.
@@ -122,6 +125,7 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 ///
 /// Thread-safe after construction.
 final class LdapDirectory {
+  private static final Logger LOGGER = LoggerFactory.getLogger(LdapDirectory.class);
   static final String CONTEXT_FACTORY = "com.sun.jndi.ldap.LdapCtxFactory";
   static final String USER_PRINCIPAL_NAME = "userPrincipalName";
   static final String ACCOUNT_NAME = "sAMAccountName";
@@ -260,6 +264,9 @@ final class LdapDirectory {
       } else if (!_startTls && !allowInsecure) {
         throw new IllegalArgumentException("LDAP: '" + url + "' would send passwords in clear text: use ldaps://, "
             + "start.tls=true, or allow.insecure=true for tests");
+      } else if (!_startTls) {
+        LOGGER.warn("LDAP: '{}' is plain ldap:// without StartTLS: user and bind passwords are sent in clear text "
+            + "(allowed by allow.insecure=true, meant for tests only; use ldaps:// or start.tls=true)", url);
       }
     }
     if (anyLdaps && _startTls) {

@@ -271,7 +271,22 @@ public class LdapAuthenticatorTest {
     IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> authenticator(plain));
     assertTrue(e.getMessage().contains("clear text"), e.getMessage());
     plain.put("allow.insecure", "true");
-    assertEquals(authenticator(plain).authenticate(basic("alice", ALICE_PASSWORD)).getUser(), "alice");
+    try (LogCapture log = new LogCapture(LdapDirectory.class)) {
+      assertEquals(authenticator(plain).authenticate(basic("alice", ALICE_PASSWORD)).getUser(), "alice");
+      // Allowed, but never silently: the start-up log names the URL that sends passwords in clear text
+      assertEquals(log._lines.size(), 1, log._lines.toString());
+      String warning = log._lines.get(0);
+      assertTrue(warning.startsWith("WARN ") && warning.contains("'ldap://localhost:" + _ldapPort + "'")
+          && warning.contains("clear text") && warning.contains("allow.insecure"), warning);
+      // Not for StartTLS or LDAPS, also with allow.insecure=true
+      Map<String, Object> startTls = new HashMap<>(plain);
+      startTls.put("start.tls", "true");
+      authenticator(startTls);
+      Map<String, Object> ldaps = ldaps();
+      ldaps.put("allow.insecure", "true");
+      authenticator(ldaps);
+      assertEquals(log._lines.size(), 1, log._lines.toString());
+    }
     // The server certificate must be trusted: without the trust store the connection is refused, never accepted
     Map<String, Object> untrusted = ldaps();
     untrusted.remove("truststore.path");
