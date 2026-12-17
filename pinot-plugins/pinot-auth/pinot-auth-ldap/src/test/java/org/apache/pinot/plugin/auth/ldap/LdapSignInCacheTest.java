@@ -332,6 +332,34 @@ public class LdapSignInCacheTest {
   }
 
   @Test
+  public void testLongUserNamesAreCutInTheLog() {
+    LdapAuthenticator authenticator = authenticator("failure.max.attempts", "1");
+    String huge = "a".repeat(10_000);
+    try (LogCapture log = new LogCapture(LdapAuthenticator.class)) {
+      // Refused by the directory, then throttled: both log lines carry the cut name, not 10,000 characters
+      refused(authenticator, huge, "x");
+      refused(authenticator, huge, "y");
+      assertEquals(log._lines.size(), 2, log._lines.toString());
+      for (String line : log._lines) {
+        assertTrue(line.contains("'" + "a".repeat(128) + "...(10000 chars)'"), line);
+        assertTrue(line.length() < 400, line);
+      }
+    }
+    // Short names are logged as they are (escaped), up to the limit
+    String limit = "b".repeat(LdapEscaping.MAX_LOGGED_USER_NAME);
+    assertEquals(LdapEscaping.userForLog(limit), limit);
+    assertEquals(LdapEscaping.userForLog("alice"), "alice");
+    assertEquals(LdapEscaping.userForLog(null), "null");
+    // The limit counts the escaped form, and the cut never splits an escape or a surrogate pair
+    String prefix = "c".repeat(LdapEscaping.MAX_LOGGED_USER_NAME - 1);
+    assertEquals(LdapEscaping.userForLog(prefix + "\n"), prefix + "...(128 chars)");
+    assertEquals(LdapEscaping.userForLog(prefix + "\r\n"), prefix + "...(129 chars)");
+    assertEquals(LdapEscaping.userForLog(prefix + "\uD83D\uDE00"), prefix + "...(129 chars)");
+    String fits = "c".repeat(LdapEscaping.MAX_LOGGED_USER_NAME - 6);
+    assertEquals(LdapEscaping.userForLog(fits + "\r" + "dd"), fits + "\\u000d...(125 chars)");
+  }
+
+  @Test
   public void testThrottledUserIsLoggedOncePerWindow() {
     LdapAuthenticator authenticator = authenticator("failure.max.attempts", "2");
     try (LogCapture log = new LogCapture(LdapAuthenticator.class)) {
