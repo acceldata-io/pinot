@@ -333,6 +333,14 @@ final class LdapDirectory {
     return _bindMode;
   }
 
+  /// A user name as Pinot names the users of this directory: trimmed, and lower-cased unless
+  /// `user.name.lowercase=false`. Applied to the names read from the directory and to names compared with them
+  /// (`service.users`, Pinot's own service account).
+  String userName(String name) {
+    String trimmed = name.trim();
+    return _userNameLowercase ? trimmed.toLowerCase(Locale.ROOT) : trimmed;
+  }
+
   /// Checks the password and returns the user with name and groups.
   User authenticate(String login, char[] password)
       throws InvalidCredentialsException, DirectoryUnavailableException {
@@ -421,9 +429,7 @@ final class LdapDirectory {
     } catch (NamingException e) {
       throw unavailable("reading the user name", e);
     }
-    if (_userNameLowercase) {
-      name = name.toLowerCase(Locale.ROOT);
-    }
+    name = userName(name);
     Set<String> groups = new LinkedHashSet<>();
     try {
       if (_groupMode == GroupMode.MEMBEROF) {

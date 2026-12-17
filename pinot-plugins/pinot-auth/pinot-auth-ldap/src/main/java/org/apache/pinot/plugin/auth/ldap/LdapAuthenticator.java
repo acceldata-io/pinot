@@ -52,7 +52,8 @@ import org.slf4j.LoggerFactory;
 /// is described in [LdapDirectory]; all settings are under `pinot.auth.ldap.`.
 ///
 /// - `service.users`: comma-separated user names of Pinot's own directory service accounts (internal calls); their
-///   principal is marked as a service account.
+///   principal is marked as a service account. Compared with the Pinot user name, so lower-cased like it unless
+///   `user.name.lowercase=false`.
 /// - `service.token.alias`: credential store alias of the `Basic` credential Pinot's own calls send (the service
 ///   account of `service.users` this process signs in as). A sign-in with exactly that user name and password is
 ///   accepted without asking the directory, so that Pinot's internal calls keep working while the directory is
@@ -104,7 +105,7 @@ public class LdapAuthenticator implements PinotAuthenticator {
     Set<String> serviceUsers = new LinkedHashSet<>();
     for (String user : config.getProperty("service.users", "").split(",")) {
       if (!user.trim().isEmpty()) {
-        serviceUsers.add(user.trim());
+        serviceUsers.add(_directory.userName(user));
       }
     }
     _serviceUsers = Set.copyOf(serviceUsers);
@@ -131,7 +132,7 @@ public class LdapAuthenticator implements PinotAuthenticator {
         }
         if (isLocalServiceAccount(user, password)) {
           AuthMetrics.mark(METRICS + "serviceLocal");
-          return new PinotPrincipal(user, Set.of(), AuthMethod.LDAP, true, Map.of());
+          return new PinotPrincipal(_localServiceUser, Set.of(), AuthMethod.LDAP, true, Map.of());
         }
         LdapSignInCache.Lookup cached = _cache.lookup(user, password);
         if (cached._verdict == LdapSignInCache.Verdict.CACHED) {
@@ -275,7 +276,7 @@ public class LdapAuthenticator implements PinotAuthenticator {
           throw new IllegalArgumentException("LDAP: the credential under service.token.alias '" + alias
               + "' is not a Basic user:password credential");
         }
-        String user = new String(decoded, 0, colon).trim();
+        String user = _directory.userName(new String(decoded, 0, colon));
         if (!_serviceUsers.contains(user)) {
           throw new IllegalArgumentException("LDAP: the service account of service.token.alias ('" + user
               + "') is not in service.users " + _serviceUsers);
@@ -296,9 +297,10 @@ public class LdapAuthenticator implements PinotAuthenticator {
     }
   }
 
-  /// The sign-in is Pinot's own service account with the password this process holds (constant-time comparison).
+  /// The sign-in is Pinot's own service account (user names compared as Pinot names users) with the password this
+  /// process holds (constant-time comparison).
   private boolean isLocalServiceAccount(String user, char[] password) {
-    if (_localServiceUser == null || !_localServiceUser.equals(user)) {
+    if (_localServiceUser == null || !_localServiceUser.equals(_directory.userName(user))) {
       return false;
     }
     ByteBuffer encoded = StandardCharsets.UTF_8.encode(CharBuffer.wrap(password));
