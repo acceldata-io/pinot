@@ -38,8 +38,8 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 /// `org.apache.pinot.controller.api.access.PinotAuthAccessControlFactory`.
 ///
 /// Requests that name no table are cluster-wide and are authorized on the cluster resource, so a principal limited to
-/// some tables cannot reach cluster state (apache/pinot#14595). A missing or rejected credential is answered with
-/// HTTP 401 and the method's challenge; a denied request with 403.
+/// some tables cannot reach cluster state (apache/pinot#14595). Database endpoints are authorized on their database. A
+/// missing or rejected credential is answered with HTTP 401 and the method's challenge; a denied request with 403.
 public class PinotAuthAccessControlFactory implements AccessControlFactory {
   /// Where the controller's BasicAuth principals are configured.
   static final String BASIC_AUTH_PRINCIPALS = "controller.admin.access.control.principals";
@@ -92,6 +92,15 @@ public class PinotAuthAccessControlFactory implements AccessControlFactory {
     public boolean hasAccess(AccessType accessType, HttpHeaders httpHeaders, String endpointUrl) {
       return _enforcer.isAllowed(authenticate(httpHeaders),
           AccessEnforcer.request(TargetType.CLUSTER, null, null, permission(accessType), accessType(accessType)));
+    }
+
+    /// A database endpoint is authorized on its database with the requirement of its database action, as the
+    /// fine-grained check does: the coarse access types (metadata reads, table management) describe tables, not
+    /// databases, and a cluster-wide request would need a grant on every table.
+    @Override
+    public boolean hasDatabaseAccess(String databaseName, String action, AccessType accessType,
+        HttpHeaders httpHeaders, String endpointUrl) {
+      return _enforcer.isAllowed(authenticate(httpHeaders), TargetType.DATABASE, databaseName, action);
     }
 
     @Override
