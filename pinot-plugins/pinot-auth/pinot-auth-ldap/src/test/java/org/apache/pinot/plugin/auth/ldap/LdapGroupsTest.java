@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.Set;
 import org.apache.pinot.plugin.auth.spi.AuthenticationException;
 import org.apache.pinot.plugin.auth.spi.PinotPrincipal;
+import org.apache.pinot.spi.env.PinotConfiguration;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
@@ -158,6 +159,79 @@ public class LdapGroupsTest {
     AuthenticationException e =
         expectThrows(AuthenticationException.class, () -> authenticator.authenticate(basic("bob", "bob-pw")));
     assertEquals(e.getMessage(), "Invalid user name or password");
+  }
+
+  /// Direct bind as `uid={0}` (or `cn={0}`) under ou=people, with or without the bind account of [#config].
+  private Map<String, Object> direct(String rdn, boolean bindAccount, String... settings) {
+    Map<String, Object> config = config(settings);
+    config.put("bind.mode", "direct");
+    config.put("user.dn.pattern", rdn + "={0}," + PEOPLE);
+    if (!bindAccount) {
+      config.remove("bind.dn");
+      config.remove("bind.password.alias");
+    }
+    return config;
+  }
+
+  @Test
+  public void testDirectBindLooksUpGroupsWithTheBindAccount() {
+    // Users may read their own entry but not the groups: a group search with their own connection finds nothing,
+    // without an error. With a bind account the groups are looked up with it and are complete
+    _ldap._usersSeeNoGroups = true;
+    try {
+      PinotPrincipal alice = authenticator(direct("uid", true, "group.mode", "search", "group.search.base", GROUPS,
+          "group.nested", "true")).authenticate(basic("alice", "alice-pw"));
+      assertEquals(alice.getUser(), "alice");
+      assertEquals(alice.getGroups(), Set.of("analysts", "all-staff"));
+      // memberOf is read again with the bind account
+      PinotPrincipal frank = authenticator(direct("cn", true, "user.name.attribute", "sAMAccountName", "group.mode",
+          "memberof")).authenticate(basic("Frank Smith", "frank-pw"));
+      assertEquals(frank.getUser(), "fsmith");
+      assertEquals(frank.getGroups(), Set.of("finance"));
+      // The user's password is still checked by the user's own bind
+      assertRefused(authenticator(direct("uid", true, "group.mode", "search", "group.search.base", GROUPS)),
+          "alice", "wrong", "Invalid user name or password");
+    } finally {
+      _ldap._usersSeeNoGroups = false;
+    }
+    // A wrong bind-account password is the directory's configuration, not the user's wrong password
+    LdapAuthenticator wrongBindPassword = new LdapAuthenticator();
+    wrongBindPassword.init(new PinotConfiguration(
+        direct("uid", true, "group.mode", "search", "group.search.base", GROUPS)),
+        alias -> alias.equals("ldap.bind.password") ? "wrong".toCharArray() : EmbeddedLdap.SECRETS.resolve(alias));
+    assertRefused(wrongBindPassword, "alice", "alice-pw", "Directory unavailable");
+    // bind.dn and bind.password.alias go together
+    Map<String, Object> halfAccount = direct("uid", true, "group.mode", "search", "group.search.base", GROUPS);
+    halfAccount.remove("bind.password.alias");
+    expectThrows(IllegalArgumentException.class, () -> authenticator(halfAccount));
+  }
+
+  @Test
+  public void testDirectBindWithoutBindAccountRefusesAnUnreadableGroupSearch() {
+    Map<String, Object> config = direct("cn", false, "user.name.attribute", "sAMAccountName", "group.mode", "search",
+        "group.search.base", GROUPS);
+    assertEquals(authenticator(config).authenticate(basic("Frank Smith", "frank-pw")).getGroups(), Set.of("finance"));
+    _ldap._usersSeeNoGroups = true;
+    try {
+      // Frank's entry lists a group under the group search base in memberOf, the search finds none: the directory's
+      // answer is inconsistent and the sign-in is refused, not let through without groups
+      assertRefused(authenticator(config), "Frank Smith", "frank-pw", "Directory unavailable");
+      // An entry without memberOf cannot be told apart from a user without groups
+      assertEquals(authenticator(direct("uid", false, "group.mode", "search", "group.search.base", GROUPS))
+          .authenticate(basic("alice", "alice-pw")).getGroups(), Set.of());
+      // A memberOf group outside the group search base is not expected in its results
+      Map<String, Object> elsewhere = direct("cn", false, "user.name.attribute", "sAMAccountName", "group.mode",
+          "search", "group.search.base", "ou=services," + BASE);
+      assertEquals(authenticator(elsewhere).authenticate(basic("Frank Smith", "frank-pw")).getGroups(), Set.of());
+    } finally {
+      _ldap._usersSeeNoGroups = false;
+    }
+  }
+
+  private static void assertRefused(LdapAuthenticator authenticator, String user, String password, String message) {
+    AuthenticationException e =
+        expectThrows(AuthenticationException.class, () -> authenticator.authenticate(basic(user, password)));
+    assertEquals(e.getMessage(), message);
   }
 
   @Test
