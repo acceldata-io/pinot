@@ -106,6 +106,35 @@ public class RangerAuthorizerTest {
     assertTrue(wrong.getMessage().contains("is not a Ranger plug-in for Pinot"), wrong.getMessage());
   }
 
+  @Test
+  public void testRefusalByPinotIsAuditedThroughThePlugin() {
+    RangerAuthorizer authorizer = new RangerAuthorizer();
+    authorizer.init(config("plugin.class", FakeRangerPluginWithAudit.class.getName()));
+    authorizer.auditDenied(ALICE, new AccessRequest(ResourceType.TABLE, "fin", "orders",
+        AccessEnforcer.LOGICAL_TABLE_QUERY_ACTION, Permission.READ, "query"), "row filters apply");
+    assertEquals(FakeRangerPlugin._audits, List.of(List.of("alice", Set.of("analysts"), "TABLE", "fin", "orders",
+        "query", "LogicalTableQuery", "row filters apply")));
+    assertTrue(FakeRangerPlugin._calls.isEmpty(), "nothing is decided again");
+
+    // A plug-in error is logged, not thrown: the request is refused either way
+    FakeRangerPlugin._fail = true;
+    authorizer.auditDenied(ALICE, new AccessRequest(ResourceType.TABLE, "fin", "orders",
+        AccessEnforcer.LOGICAL_TABLE_QUERY_ACTION, Permission.READ, "query"), "row filters apply");
+    assertEquals(FakeRangerPlugin._audits.size(), 1);
+  }
+
+  @Test
+  public void testPluginWithoutAuditDeniedStillWorks() {
+    // A plug-in that predates auditDenied: initialised, decides as before, refusals by Pinot are not audited in Ranger
+    RangerAuthorizer authorizer = new RangerAuthorizer();
+    authorizer.init(config("plugin.class", FakeRangerPlugin.class.getName()));
+    authorizer.auditDenied(ALICE, new AccessRequest(ResourceType.TABLE, "fin", "orders",
+        AccessEnforcer.LOGICAL_TABLE_QUERY_ACTION, Permission.READ, "query"), "row filters apply");
+    assertTrue(FakeRangerPlugin._audits.isEmpty());
+    assertTrue(authorizer.authorize(ALICE, new AccessRequest(ResourceType.TABLE, "default", "orders", "GetTableConfig",
+        Permission.READ, "read_metadata")).isAllowed());
+  }
+
   private static PinotConfiguration config(String... keyValues) {
     Map<String, Object> map = new HashMap<>();
     for (int i = 0; i < keyValues.length; i += 2) {
@@ -120,10 +149,12 @@ public class RangerAuthorizerTest {
     static List<List<Object>> _calls = new ArrayList<>();
     static boolean _closed;
     static boolean _fail;
+    public static List<List<Object>> _audits = new ArrayList<>();
 
-    static void reset() {
+    public static void reset() {
       _settings = null;
       _calls = new ArrayList<>();
+      _audits = new ArrayList<>();
       _closed = false;
       _fail = false;
     }
@@ -154,6 +185,19 @@ public class RangerAuthorizerTest {
 
     public void close() {
       _closed = true;
+    }
+  }
+
+  /// A plug-in with the optional auditDenied method of the PinotAccessChecker contract.
+  public static class FakeRangerPluginWithAudit extends FakeRangerPlugin {
+    public void auditDenied(String user, Set<String> groups, String resourceType, String database, String table,
+        String accessType, String action, String reason) {
+      if (_fail) {
+        throw new IllegalStateException("audit failed");
+      }
+      List<Object> audit = new ArrayList<>();
+      Collections.addAll(audit, user, groups, resourceType, database, table, accessType, action, reason);
+      _audits.add(audit);
     }
   }
 }

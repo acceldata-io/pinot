@@ -46,6 +46,7 @@ import org.apache.pinot.spi.auth.TableRowColAccessResultImpl;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants.Broker;
+import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -118,6 +119,11 @@ public class PinotAuthAccessControlFactory extends AccessControlFactory {
     }
     // Tables already reported as refused for unapplied row filters (one warning per table, not per query)
     private final Set<String> _reportedUnfilteredTables = ConcurrentHashMap.newKeySet();
+    // Raw tables whose refusal for unapplied row filters was already audited for a request: a query's tables are
+    // checked more than once (authorize(identity, tables), then hasAccess), and the refusal is audited once. Same
+    // weak, identity-compared keys as the request principals.
+    private final Cache<RequesterIdentity, Set<String>> _auditedRefusals = CacheBuilder.newBuilder()
+        .weakKeys().expireAfterWrite(REQUEST_PRINCIPAL_SECONDS, TimeUnit.SECONDS).build();
 
     PinotAuthAccessControl(AccessEnforcer enforcer, boolean rowFiltersApplied) {
       _enforcer = enforcer;
@@ -139,7 +145,7 @@ public class PinotAuthAccessControlFactory extends AccessControlFactory {
         return TableAuthorizationResult.success();
       }
       String table = brokerRequest.getQuerySource().getTableName();
-      return canQuery(principal, table) ? TableAuthorizationResult.success()
+      return canQuery(requesterIdentity, principal, table) ? TableAuthorizationResult.success()
           : new TableAuthorizationResult(Set.of(table));
     }
 
@@ -151,7 +157,7 @@ public class PinotAuthAccessControlFactory extends AccessControlFactory {
       }
       Set<String> failedTables = new HashSet<>();
       for (String table : tables) {
-        if (!canQuery(principal, table)) {
+        if (!canQuery(requesterIdentity, principal, table)) {
           failedTables.add(table);
         }
       }
@@ -168,6 +174,8 @@ public class PinotAuthAccessControlFactory extends AccessControlFactory {
         return true;
       }
       PinotPrincipal principal = authenticate(authorization(httpHeaders));
+      // Not audited here: the broker checks every table of a query with authorize(identity, tables) as well, which
+      // audits the refusal once for the request (this call has no request identity to tell requests apart)
       if (targetType == TargetType.TABLE && Actions.Table.QUERY.equals(action) && !rowFiltersAllowQuery(principal,
           targetId)) {
         return false;
@@ -190,16 +198,50 @@ public class PinotAuthAccessControlFactory extends AccessControlFactory {
       return filters.isEmpty() ? TableRowColAccessResultImpl.unrestricted() : new TableRowColAccessResultImpl(filters);
     }
 
+    /// Audited by the enforcer as a denial: in Pinot's security audit and, in `ranger` mode, in Ranger's.
+    @Override
+    public void auditDenied(RequesterIdentity requesterIdentity, String table, String action, String reason) {
+      PinotPrincipal principal;
+      try {
+        principal = authenticate(requesterIdentity);
+      } catch (RuntimeException e) {
+        LOGGER.warn("Cannot audit the refusal of {} on {}: the caller cannot be identified: {}", action, table,
+            e.getMessage());
+        return;
+      }
+      _enforcer.auditDenied(principal, table, action, reason);
+    }
+
     /// The cluster has exactly one authentication method, so the user name identifies the principal.
     @Override
     public String getPrincipalName(RequesterIdentity requesterIdentity) {
       return authenticate(requesterIdentity).getUser();
     }
 
-    private boolean canQuery(PinotPrincipal principal, String table) {
-      return _enforcer.isAllowed(principal,
-          AccessEnforcer.request(TargetType.TABLE, table, null, Permission.READ, QUERY_ACCESS_TYPE))
-          && rowFiltersAllowQuery(principal, table);
+    private boolean canQuery(@Nullable RequesterIdentity requesterIdentity, PinotPrincipal principal, String table) {
+      if (!_enforcer.isAllowed(principal,
+          AccessEnforcer.request(TargetType.TABLE, table, null, Permission.READ, QUERY_ACCESS_TYPE))) {
+        return false;
+      }
+      if (rowFiltersAllowQuery(principal, table)) {
+        return true;
+      }
+      auditRowFilterRefusal(requesterIdentity, principal, table);
+      return false;
+    }
+
+    /// The authorizer allowed the query of the table, then it was refused for unapplied row filters: audited as a
+    /// denial, once per request and table.
+    private void auditRowFilterRefusal(@Nullable RequesterIdentity requesterIdentity, PinotPrincipal principal,
+        String table) {
+      String rawTable = TableNameBuilder.extractRawTableName(table);
+      if (requesterIdentity != null && !_auditedRefusals.asMap()
+          .computeIfAbsent(requesterIdentity, identity -> ConcurrentHashMap.newKeySet()).add(rawTable)) {
+        return;
+      }
+      _enforcer.auditDenied(principal, table, AccessEnforcer.ROW_FILTERED_TABLE_QUERY_ACTION,
+          "row filters apply to table " + rawTable + ", which the broker does not apply ("
+              + Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH + " is off)");
     }
 
     /// False when the authorizer has row filters for the caller on the table but the broker does not apply them.

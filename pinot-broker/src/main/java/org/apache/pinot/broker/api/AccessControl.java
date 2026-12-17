@@ -136,6 +136,19 @@ public interface AccessControl extends FineGrainedAccessControl {
   }
 
   /**
+   * Records in the security audit a query that the broker refused itself after the tables were authorized, e.g. a
+   * logical table query refused because row filters apply to one of its tables. It only audits: the broker refuses
+   * the query whatever this does, so implementations must not throw. By default nothing is recorded.
+   *
+   * @param requesterIdentity requester identity
+   * @param table the table that caused the refusal, with or without type suffix
+   * @param action what was refused, e.g. {@code LogicalTableQuery}
+   * @param reason why the query was refused
+   */
+  default void auditDenied(RequesterIdentity requesterIdentity, String table, String action, String reason) {
+  }
+
+  /**
    * Returns the name of the authenticated principal behind the requester identity. The broker records it with the
    * results of a cursor query so that only the same principal can read them later.
    * By default principals are not identified by name ({@code null}): stored results are then protected by table

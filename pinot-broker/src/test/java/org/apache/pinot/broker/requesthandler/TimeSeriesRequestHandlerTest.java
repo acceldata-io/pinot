@@ -24,6 +24,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.Response;
@@ -35,6 +37,8 @@ import org.apache.pinot.common.auth.BasicAuthTokenUtils;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
+import org.apache.pinot.spi.auth.TableRowColAccessResult;
+import org.apache.pinot.spi.auth.TableRowColAccessResultImpl;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.env.PinotConfiguration;
@@ -282,6 +286,53 @@ public class TimeSeriesRequestHandlerTest {
         List.of("metrics_REALTIME"), true), 403, "row-level filters");
     // With row/column level auth off, row filters are not in force on any query path.
     TimeSeriesRequestHandler.checkTableAccess(accessControl, rlsUser, null, List.of("metrics_REALTIME"), false);
+  }
+
+  @Test
+  public void testRowFilterRefusalIsAudited() {
+    // The tables were allowed, so the refusal for row filters is audited as a denial on the filtered table
+    List<String> audited = new CopyOnWriteArrayList<>();
+    AccessControl accessControl = rowFilteredAccessControl(audited::add);
+    assertDenied(() -> TimeSeriesRequestHandler.checkTableAccess(accessControl, null, null,
+        List.of("metrics_REALTIME", "other_OFFLINE"), true), 403, "row-level filters");
+    assertEquals(audited, List.of("metrics TimeSeriesQuery: row filters apply to table metrics, which time-series "
+        + "queries cannot apply"));
+
+    audited.clear();
+    TimeSeriesRequestHandler.checkTableAccess(accessControl, null, null, List.of("other_OFFLINE"), true);
+    TimeSeriesRequestHandler.checkTableAccess(accessControl, null, null, List.of("metrics_REALTIME"), false);
+    assertEquals(audited, List.of(), "no refusal, nothing audited");
+
+    // An audit failure does not turn the refusal into an allow
+    assertDenied(() -> TimeSeriesRequestHandler.checkTableAccess(rowFilteredAccessControl(audit -> {
+      throw new IllegalStateException("audit failed");
+    }), null, null, List.of("metrics_REALTIME"), true), 403, "row-level filters");
+  }
+
+  /// Allows every table, has a row filter on `metrics`, and passes audited refusals to `audit`.
+  private static AccessControl rowFilteredAccessControl(Consumer<String> audit) {
+    return new AccessControl() {
+      @Override
+      public TableAuthorizationResult authorize(RequesterIdentity requesterIdentity, Set<String> tables) {
+        return TableAuthorizationResult.success();
+      }
+
+      @Override
+      public boolean hasAccess(HttpHeaders httpHeaders, TargetType targetType, String targetId, String action) {
+        return true;
+      }
+
+      @Override
+      public TableRowColAccessResult getRowColFilters(RequesterIdentity requesterIdentity, String table) {
+        return "metrics".equals(table) ? new TableRowColAccessResultImpl(List.of("region = 'south'"))
+            : TableRowColAccessResultImpl.unrestricted();
+      }
+
+      @Override
+      public void auditDenied(RequesterIdentity requesterIdentity, String table, String action, String reason) {
+        audit.accept(table + " " + action + ": " + reason);
+      }
+    };
   }
 
   @Test
