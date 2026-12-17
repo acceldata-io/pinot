@@ -76,7 +76,8 @@ import org.slf4j.LoggerFactory;
 ///   the certificate.
 /// - Failover: `urls` is a comma-separated list; the servers are tried in order until one accepts the connection,
 ///   each within `connect.timeout.ms` (default 5000); answers must come within `read.timeout.ms` (default 10000),
-///   which also bounds each read of the StartTLS handshake. A wrong password is never retried on another server.
+///   which also bounds each read of the StartTLS handshake and the handshake as a whole. A wrong password is never
+///   retried on another server.
 /// - `bind.mode=search` (default): the bind account (`bind.dn`, password from the credential store alias
 ///   `bind.password.alias`) searches `user.search.base` (scope `user.search.scope` = `subtree` (default) or
 ///   `one`) with `user.search.filter` (default `(uid={0})`, `{0}` = the escaped login name); exactly one entry must
@@ -712,17 +713,27 @@ final class LdapDirectory {
       }
       if (_startTls) {
         StartTlsResponse tls = (StartTlsResponse) context.extendedOperation(new StartTlsRequest());
-        // JNDI's timeouts do not cover the TLS handshake: a server that stalls in it would hold this thread
+        // JNDI's timeouts do not cover the TLS handshake: a server that stalls in it, or answers it slowly, would hold
+        // this thread
         LdapSocketFactory handshake = LdapSocketFactory.forStartTls(
             _sslFactory != null ? _sslFactory : (SSLSocketFactory) SSLSocketFactory.getDefault(), _readTimeoutMs);
+        IOException failure = null;
+        boolean expired;
         try {
           tls.negotiate(handshake);
         } catch (IOException e) {
-          CommunicationException failed = new CommunicationException("StartTLS failed: " + e.getMessage());
-          failed.setRootCause(e);
-          throw failed;
+          failure = e;
         } finally {
-          handshake.restoreTimeout();
+          expired = handshake.finish();
+        }
+        if (expired) {
+          failure = new SocketTimeoutException("StartTLS handshake not complete within read.timeout.ms ("
+              + _readTimeoutMs + " ms)");
+        }
+        if (failure != null) {
+          CommunicationException failed = new CommunicationException("StartTLS failed: " + failure.getMessage());
+          failed.setRootCause(failure);
+          throw failed;
         }
         context.addToEnvironment(Context.SECURITY_AUTHENTICATION, "simple");
         context.addToEnvironment(Context.SECURITY_PRINCIPAL, name);

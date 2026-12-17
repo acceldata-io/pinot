@@ -418,15 +418,48 @@ public class LdapAuthenticatorTest {
     }
   }
 
+  @Test(timeOut = 30_000)
+  public void testTricklingStartTlsHandshakeIsBoundedInTotal()
+      throws Exception {
+    // A server that answers the TLS handshake one byte at a time, each byte well within the read timeout: the
+    // handshake as a whole must still end within the read timeout (a 16 KB record at this pace takes half an hour)
+    try (StalledStartTlsServer server = new StalledStartTlsServer(100)) {
+      Map<String, Object> config = new HashMap<>();
+      config.put("urls", "ldap://127.0.0.1:" + server._socket.getLocalPort());
+      config.put("start.tls", "true");
+      config.put("connect.timeout.ms", "1000");
+      config.put("read.timeout.ms", "1500");
+      config.put("bind.mode", "direct");
+      config.put("user.dn.pattern", "uid={0},ou=people," + BASE);
+      long start = System.nanoTime();
+      LdapDirectory.DirectoryUnavailableException e = expectThrows(LdapDirectory.DirectoryUnavailableException.class,
+          () -> directory(config).authenticate("alice", ALICE_PASSWORD.toCharArray()));
+      long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+      assertTrue(e.getMessage().contains("no answer in time"), e.getMessage());
+      assertTrue(elapsedMs < 10_000, "took " + elapsedMs + " ms");
+      // The client kept reading: no single read timed out
+      assertTrue(server._handshakeBytes.get() > 5, "sent " + server._handshakeBytes.get() + " bytes");
+    }
+  }
+
   /// A plain LDAP server that answers a bind and the StartTLS request with success, then reads whatever the client
-  /// sends (its TLS ClientHello) and never answers.
+  /// sends (its TLS ClientHello) and never answers, or, with a trickle interval, answers it with the start of a 16 KB
+  /// TLS handshake record, one byte per interval.
   private static final class StalledStartTlsServer implements AutoCloseable {
     final ServerSocket _socket;
     final AtomicInteger _startTlsRequests = new AtomicInteger();
+    final AtomicInteger _handshakeBytes = new AtomicInteger();
     private final List<Socket> _clients = new CopyOnWriteArrayList<>();
+    private final long _trickleMs;
 
     StalledStartTlsServer()
         throws IOException {
+      this(0);
+    }
+
+    StalledStartTlsServer(long trickleMs)
+        throws IOException {
+      _trickleMs = trickleMs;
       _socket = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
       Thread acceptor = new Thread(this::accept, "stalled-starttls");
       acceptor.setDaemon(true);
@@ -480,12 +513,22 @@ public class LdapAuthenticatorTest {
           out.write(concat(new byte[]{0x30, (byte) content.length}, content));
           out.flush();
         }
+        if (_trickleMs > 0) {
+          // TLS record header: handshake, TLS 1.2, 16384 bytes; then the body, one byte at a time
+          byte[] header = {0x16, 0x03, 0x03, 0x40, 0x00};
+          for (int i = 0; ; i++) {
+            out.write(i < header.length ? header[i] : 0);
+            out.flush();
+            _handshakeBytes.incrementAndGet();
+            Thread.sleep(_trickleMs);
+          }
+        }
         // Stall: swallow the handshake, answer nothing, keep the connection open
         byte[] buffer = new byte[4096];
         while (in.read(buffer) >= 0) {
           // nothing
         }
-      } catch (IOException e) {
+      } catch (IOException | InterruptedException e) {
         // closed
       }
     }
