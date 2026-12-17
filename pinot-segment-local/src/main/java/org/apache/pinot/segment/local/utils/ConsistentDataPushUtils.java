@@ -123,9 +123,9 @@ public class ConsistentDataPushUtils {
           new StartReplaceSegmentsRequest(segmentsFrom, segmentsTo);
       DEFAULT_RETRY_POLICY.attempt(() -> {
         try {
-          SimpleHttpResponse response =
-              FILE_UPLOAD_DOWNLOAD_CLIENT.startReplaceSegments(startSegmentUri, startReplaceSegmentsRequest,
-                  authProvider);
+          SimpleHttpResponse response = ControllerCredentialRenewal.send(authProvider,
+              () -> FILE_UPLOAD_DOWNLOAD_CLIENT.startReplaceSegments(startSegmentUri, startReplaceSegmentsRequest,
+                  authProvider));
           String responseString = response.getResponse();
           LOGGER.info(
               "Got response {}: {} while sending start replace segment request for table: {}, uploadURI: {}, request:"
@@ -167,9 +167,9 @@ public class ConsistentDataPushUtils {
               segmentLineageEntryId, false);
       DEFAULT_RETRY_POLICY.attempt(() -> {
         try {
-          SimpleHttpResponse response =
-              FILE_UPLOAD_DOWNLOAD_CLIENT.endReplaceSegments(uri, HttpClient.DEFAULT_SOCKET_TIMEOUT_MS,
-                  null, authProvider);
+          SimpleHttpResponse response = ControllerCredentialRenewal.send(authProvider,
+              () -> FILE_UPLOAD_DOWNLOAD_CLIENT.endReplaceSegments(uri, HttpClient.DEFAULT_SOCKET_TIMEOUT_MS,
+                  null, authProvider));
           LOGGER.info("Got response {}: {} while sending end replace segment request for table: {}, uploadURI: {}",
               response.getStatusCode(), response.getResponse(), rawTableName, uri);
           return true;
@@ -203,7 +203,8 @@ public class ConsistentDataPushUtils {
         try {
           URI uri = FileUploadDownloadClient.getRevertReplaceSegmentsURI(entry.getKey(), rawTableName,
               TableType.OFFLINE.name(), segmentLineageEntryId, true);
-          SimpleHttpResponse response = FILE_UPLOAD_DOWNLOAD_CLIENT.revertReplaceSegments(uri, authProvider);
+          SimpleHttpResponse response = ControllerCredentialRenewal.send(authProvider,
+              () -> FILE_UPLOAD_DOWNLOAD_CLIENT.revertReplaceSegments(uri, authProvider));
           LOGGER.info("Got response {}: {} while sending revert replace segment request for table: {}, uploadURI: {}",
               response.getStatusCode(), response.getResponse(), rawTableName, entry.getKey());
         } catch (URISyntaxException | HttpErrorStatusException | IOException e) {
@@ -237,8 +238,9 @@ public class ConsistentDataPushUtils {
       try {
         controllerURI = new URI(pinotClusterSpec.getControllerURI());
         AuthProvider authProvider = AuthProviderUtils.makeAuthProvider(spec);
-        Map<String, List<String>> segments =
-            FILE_UPLOAD_DOWNLOAD_CLIENT.getSegments(controllerURI, rawTableName, TableType.OFFLINE, true, authProvider);
+        URI uri = controllerURI;
+        Map<String, List<String>> segments = ControllerCredentialRenewal.send(authProvider,
+            () -> FILE_UPLOAD_DOWNLOAD_CLIENT.getSegments(uri, rawTableName, TableType.OFFLINE, true, authProvider));
         offlineSegments = segments.get(TableType.OFFLINE.toString());
         uriToOfflineSegments.put(controllerURI, offlineSegments);
       } catch (URISyntaxException e) {
