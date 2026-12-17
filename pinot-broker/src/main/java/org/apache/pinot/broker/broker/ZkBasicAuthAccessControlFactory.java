@@ -121,6 +121,12 @@ public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
       return new TableAuthorizationResult(failedTables);
     }
 
+    /// Users are identified by their user name, which the password is checked against.
+    @Override
+    public String getPrincipalName(RequesterIdentity requesterIdentity) {
+      return getPrincipalAuth(requesterIdentity).orElseThrow(() -> new NotAuthorizedException("Basic")).getName();
+    }
+
     private Optional<ZkBasicAuthPrincipal> getPrincipalAuth(RequesterIdentity requesterIdentity) {
       Collection<String> tokens = extractAuthorizationTokens(requesterIdentity);
       if (tokens == null || tokens.isEmpty()) {

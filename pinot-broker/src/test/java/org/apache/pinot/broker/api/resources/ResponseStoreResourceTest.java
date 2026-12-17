@@ -22,6 +22,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.container.AsyncResponse;
@@ -31,6 +32,8 @@ import javax.ws.rs.core.UriInfo;
 import org.apache.pinot.broker.api.AccessControl;
 import org.apache.pinot.broker.api.HttpRequesterIdentity;
 import org.apache.pinot.broker.broker.AccessControlFactory;
+import org.apache.pinot.broker.broker.BasicAuthAccessControlFactory;
+import org.apache.pinot.common.auth.BasicAuthTokenUtils;
 import org.apache.pinot.common.cursors.AbstractResponseStore;
 import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.response.CursorResponse;
@@ -258,5 +261,33 @@ public class ResponseStoreResourceTest {
     String newerJson = unownedJson.replaceFirst("\\{", "{\"someLaterField\":1,");
     assertSame(JsonUtils.stringToObject(newerJson, CursorResponseNative.class).getClass(),
         CursorResponseNative.class);
+  }
+  /// With Basic authentication the results are stored with the authenticated user name, as the broker does when it
+  /// stores the results of a cursor query, and another user is refused.
+  @Test
+  public void testBasicAuthOtherUserIsRefused()
+      throws Exception {
+    AccessControlFactory basic = new BasicAuthAccessControlFactory();
+    basic.init(new PinotConfiguration(Map.of("principals", "alice,bob", "principals.alice.password", "alicesecret",
+        "principals.bob.password", "bobsecret")));
+    _resource._accessControlFactory = basic;
+
+    Request alice = basicRequest("alice", "alicesecret");
+    String owner = basic.create().getPrincipalName(PinotClientRequest.makeHttpIdentity(alice));
+    when(_responseStore.readResponse(OWNED)).thenReturn(storedResponse(OWNED, owner));
+
+    assertEquals(_resource.getSqlQueryMetadata(OWNED, alice).getRequestId(), OWNED);
+    WebApplicationException e = expectThrows(WebApplicationException.class,
+        () -> _resource.getSqlQueryMetadata(OWNED, basicRequest("bob", "bobsecret")));
+    assertEquals(e.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+  }
+
+  private static Request basicRequest(String user, String password) {
+    Request request = mock(Request.class);
+    when(request.getHeaderNames()).thenReturn(List.of("authorization"));
+    when(request.getHeaders("authorization")).thenReturn(
+        List.of(BasicAuthTokenUtils.toBasicAuthToken(user, password)));
+    when(request.getRequestURL()).thenReturn(new StringBuilder("http://localhost:8099/responseStore"));
+    return request;
   }
 }

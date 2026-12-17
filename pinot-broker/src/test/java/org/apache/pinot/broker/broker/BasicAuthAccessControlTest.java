@@ -199,4 +199,22 @@ public class BasicAuthAccessControlTest {
     Assert.assertTrue(_accessControl.authorize(identity, request).hasAccess());
     Assert.assertTrue(_accessControl.authorize(identity, _tableNames).hasAccess());
   }
+  @Test
+  public void testPrincipalName() {
+    Assert.assertEquals(_accessControl.getPrincipalName(identity(TOKEN_USER)), "user");
+    Assert.assertEquals(_accessControl.getPrincipalName(identity(TOKEN_ADMIN)), "admin");
+
+    // Unknown credentials are not a principal
+    WebApplicationException e = Assert.expectThrows(WebApplicationException.class,
+        () -> _accessControl.getPrincipalName(identity("Basic dXNlcjp3cm9uZw"))); // user:wrong
+    Assert.assertEquals(e.getResponse().getStatus(), 401);
+  }
+
+  private static HttpRequesterIdentity identity(String token) {
+    Multimap<String, String> headers = ArrayListMultimap.create();
+    headers.put(HEADER_AUTHORIZATION, token);
+    HttpRequesterIdentity identity = new HttpRequesterIdentity();
+    identity.setHttpHeaders(headers);
+    return identity;
+  }
 }
