@@ -201,7 +201,10 @@ public class DedupKeyStore implements AutoCloseable {
         if (current != null && Arrays.equals(current, expectedValues.get(i))) {
           _store.delete(COLUMN_FAMILY, key);
           _numKeys.decrementAndGet();
-          _segmentRegistry.removeRef(MetadataCodec.decodeSegmentId(current));
+          // A malformed value has no segment to release.
+          if (current.length >= Integer.BYTES) {
+            _segmentRegistry.removeRef(MetadataCodec.decodeSegmentId(current));
+          }
           numDeleted++;
         }
       } finally {

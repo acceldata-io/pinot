@@ -353,7 +353,10 @@ public class PrimaryKeyLocationStore implements AutoCloseable {
         if (current != null && Arrays.equals(current, expectedValues.get(i))) {
           _store.delete(PRIMARY, key);
           _numPrimaryKeys.decrementAndGet();
-          removeRef(current);
+          // A malformed value has no segment to release.
+          if (current.length >= Integer.BYTES) {
+            removeRef(current);
+          }
           numDeleted++;
         }
       } finally {
