@@ -48,15 +48,26 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 /// - its `aud` or `azp` is one of `client.ids` (tokens issued to other applications are refused);
 /// - `expires_in` is positive;
 /// - it carries an `email` with `email_verified` true (the token must have been granted the `email` scope);
-/// - with `hosted.domain`, the email belongs to that Google Workspace domain.
+/// - with `hosted.domain`, the account is managed by that Google Workspace domain: its `hd` value equals
+///   `hosted.domain`.
+///
+/// The e-mail address alone does not prove domain membership: a consumer Google account can be registered with any
+/// verified address, including one at your domain, and keeps it after the person leaves. Google's own answer for "is
+/// this a Workspace account of that domain" is `hd`, which the token-info answer for an access token does not carry.
+/// So with `hosted.domain` the handler makes a second call, to Google's user-info endpoint with the access token, and
+/// accepts the token only when that answer has `hd` equal to `hosted.domain`; an account without `hd` (consumer
+/// account) is refused. Without `hosted.domain` there is no second call and any verified Google account of your
+/// clients is accepted: restrict users with authorization rules then.
 ///
 /// The user is the email; scopes come from `scope`. Google reports no groups: map groups with identity mapping.
 ///
 /// Settings: `client.ids` (required, comma list), `hosted.domain`, `token.pattern` (default `ya29\..+`; other tokens
-/// return `null`), `tokeninfo.url` (default `https://oauth2.googleapis.com/tokeninfo`), `http.timeout.ms` (3000).
+/// return `null`), `tokeninfo.url` (default `https://oauth2.googleapis.com/tokeninfo`), `userinfo.url` (default
+/// `https://openidconnect.googleapis.com/v1/userinfo`, called only with `hosted.domain`), `http.timeout.ms` (3000).
 /// Thread-safe after [#init].
 public class GoogleTokenHandler implements OAuthTokenHandler {
   public static final String DEFAULT_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo";
+  public static final String DEFAULT_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo";
 
   private String _name;
   private String _challenge;
@@ -67,6 +78,7 @@ public class GoogleTokenHandler implements OAuthTokenHandler {
   private String _hostedDomain;
   private Pattern _tokenPattern;
   private String _tokenInfoUrl;
+  private String _userInfoUrl;
 
   @Override
   public void init(HandlerContext context) {
@@ -80,6 +92,7 @@ public class GoogleTokenHandler implements OAuthTokenHandler {
     _hostedDomain = domain == null ? null : domain.toLowerCase(Locale.ROOT);
     _tokenPattern = Pattern.compile(config.getProperty("token.pattern", "ya29\\..+"));
     _tokenInfoUrl = config.getProperty("tokeninfo.url", DEFAULT_TOKENINFO_URL).trim();
+    _userInfoUrl = config.getProperty("userinfo.url", DEFAULT_USERINFO_URL).trim();
   }
 
   @Nullable
@@ -88,30 +101,9 @@ public class GoogleTokenHandler implements OAuthTokenHandler {
     if (!_tokenPattern.matcher(token).matches()) {
       return null;
     }
-    HttpCalls.Response response;
-    try {
-      // POST keeps the token out of URLs and access logs
-      response = _http.postForm(_tokenInfoUrl, Collections.singletonMap("access_token", token),
-          Collections.emptyMap());
-    } catch (IOException | RuntimeException e) {
-      throw new AuthenticationException("Identity provider unavailable for " + _name + ": token-info call failed",
-          _challenge, e);
-    }
-    if (response.getStatus() == 400 || response.getStatus() == 401) {
-      // Google answers 400 invalid_token for expired, revoked or malformed tokens
-      throw reject("rejected by Google");
-    }
-    if (!response.isOk()) {
-      throw new AuthenticationException("Identity provider unavailable for " + _name + ": token-info call answered "
-          + response.getStatus(), _challenge);
-    }
-    Map<String, Object> info;
-    try {
-      info = Json.parseObject(response.getBody());
-    } catch (IllegalArgumentException e) {
-      throw new AuthenticationException("Identity provider unavailable for " + _name + ": token-info answer is not "
-          + "JSON", _challenge);
-    }
+    Map<String, Object> info = call("token-info", () ->
+        // POST keeps the token out of URLs and access logs
+        _http.postForm(_tokenInfoUrl, Collections.singletonMap("access_token", token), Collections.emptyMap()));
     String audience = JsonMapping.getString(info, "aud");
     String authorizedParty = JsonMapping.getString(info, "azp");
     if (!_clientIds.contains(audience) && !_clientIds.contains(authorizedParty)) {
@@ -125,13 +117,55 @@ public class GoogleTokenHandler implements OAuthTokenHandler {
     if (email == null || !"true".equals(JsonMapping.getString(info, "email_verified"))) {
       throw reject("no verified email (grant the email scope)");
     }
-    if (_hostedDomain != null && !email.toLowerCase(Locale.ROOT).endsWith("@" + _hostedDomain)) {
-      throw reject("not in the " + _hostedDomain + " domain");
+    String hostedDomain = null;
+    if (_hostedDomain != null) {
+      // Domain membership is hd (set only for Workspace accounts), never the e-mail suffix; token-info has no hd
+      Map<String, Object> userInfo = call("user-info", () -> _http.get(_userInfoUrl,
+          Collections.singletonMap("Authorization", "Bearer " + token)));
+      hostedDomain = JsonMapping.getString(userInfo, "hd");
+      if (hostedDomain == null || !_hostedDomain.equals(hostedDomain.trim().toLowerCase(Locale.ROOT))) {
+        throw reject("not a Google Workspace account of the " + _hostedDomain + " domain");
+      }
     }
     Map<String, Object> attributes = new LinkedHashMap<>(info);
+    if (hostedDomain != null) {
+      attributes.put("hd", hostedDomain);
+    }
     attributes.put("handler", _name);
     return new TokenIdentity(email, Collections.emptySet(), JsonMapping.getStrings(info, "scope"),
         _clock.instant().plusSeconds(expiresIn), "https://accounts.google.com", attributes);
+  }
+
+  /// One call to Google: 400 / 401 means the token is bad, any other non-2xx answer or a failure means Google is
+  /// unavailable; both refuse the request.
+  private Map<String, Object> call(String call, GoogleCall request) {
+    HttpCalls.Response response;
+    try {
+      response = request.send();
+    } catch (IOException | RuntimeException e) {
+      throw new AuthenticationException("Identity provider unavailable for " + _name + ": " + call + " call failed",
+          _challenge, e);
+    }
+    if (response.getStatus() == 400 || response.getStatus() == 401) {
+      // Google answers 400 / 401 invalid_token for expired, revoked or malformed tokens
+      throw reject("rejected by Google (" + call + " call answered " + response.getStatus() + ")");
+    }
+    if (!response.isOk()) {
+      throw new AuthenticationException("Identity provider unavailable for " + _name + ": " + call + " call answered "
+          + response.getStatus(), _challenge);
+    }
+    try {
+      return Json.parseObject(response.getBody());
+    } catch (IllegalArgumentException e) {
+      throw new AuthenticationException("Identity provider unavailable for " + _name + ": " + call + " answer is not "
+          + "JSON", _challenge);
+    }
+  }
+
+  @FunctionalInterface
+  private interface GoogleCall {
+    HttpCalls.Response send()
+        throws IOException;
   }
 
   private AuthenticationException reject(String reason) {

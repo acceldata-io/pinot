@@ -26,6 +26,7 @@ import org.apache.pinot.plugin.auth.spi.AuthenticationException;
 import org.apache.pinot.plugin.auth.spi.TokenIdentity;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
@@ -51,10 +52,16 @@ public class GoogleTokenHandlerTest {
     _google.close();
   }
 
+  @BeforeMethod
+  public void clearGoogle() {
+    _google.reset();
+  }
+
   private GoogleTokenHandler handler(String hostedDomain) {
     Map<String, Object> settings = new HashMap<>();
     settings.put("client.ids", CLIENT + ",other-client");
     settings.put("tokeninfo.url", _google.url("/tokeninfo"));
+    settings.put("userinfo.url", _google.url("/userinfo"));
     if (hostedDomain != null) {
       settings.put("hosted.domain", hostedDomain);
     }
@@ -70,14 +77,53 @@ public class GoogleTokenHandlerTest {
         + "\",\"access_type\":\"online\"}";
   }
 
+  /// User-info answer; `hd` is present only for Google Workspace accounts.
+  private static String userInfo(String email, String hostedDomain) {
+    return "{\"sub\":\"1077\",\"email\":\"" + email + "\",\"email_verified\":true"
+        + (hostedDomain == null ? "" : ",\"hd\":\"" + hostedDomain + "\"") + "}";
+  }
+
   @Test
   public void testValidAccessToken() {
     _google.answer("/tokeninfo", 200, info(CLIENT, "alice@example.com", "true", 1800));
+    _google.answer("/userinfo", 200, userInfo("alice@example.com", "example.com"));
     TokenIdentity identity = handler("example.com").validate("ya29.a0-access-token");
     assertEquals(identity.getUser(), "alice@example.com");
     assertEquals(identity.getExpiresAt(), NOW.plusSeconds(1800));
     assertEquals(identity.getScopes(), Set.of("openid", "https://www.googleapis.com/auth/userinfo.email"));
-    assertEquals(_google._requests.get(_google._requests.size() - 1)._body, "access_token=ya29.a0-access-token");
+    assertEquals(identity.getAttributes().get("hd"), "example.com");
+    assertEquals(_google._requests.size(), 2);
+    assertEquals(_google._requests.get(0)._body, "access_token=ya29.a0-access-token");
+    assertEquals(_google._requests.get(1)._path, "/userinfo");
+    assertEquals(_google._requests.get(1)._authorization, "Bearer ya29.a0-access-token");
+  }
+
+  @Test
+  public void testHostedDomainIsCheckedAgainstHd() {
+    GoogleTokenHandler handler = handler("example.com");
+    _google.answer("/tokeninfo", 200, info(CLIENT, "alice@example.com", "true", 1800));
+    // A consumer account (or a former employee's personal account) registered with a verified corporate address
+    _google.answer("/userinfo", 200, userInfo("alice@example.com", null));
+    assertRejected(handler, "not a Google Workspace account of the example.com domain");
+    // A Workspace account of another organisation
+    _google.answer("/userinfo", 200, userInfo("alice@example.com", "other.example"));
+    assertRejected(handler, "not a Google Workspace account of the example.com domain");
+    // Google refuses the user-info call or is unavailable: refused as well
+    _google.answer("/userinfo", 401, "{\"error\":\"invalid_token\"}");
+    assertRejected(handler, "rejected by Google");
+    _google.answer("/userinfo", 503, "");
+    assertRejected(handler, "unavailable");
+    // An account of the domain whose address is in a secondary domain of the same Workspace
+    _google.answer("/tokeninfo", 200, info(CLIENT, "bob@example.org", "true", 1800));
+    _google.answer("/userinfo", 200, userInfo("bob@example.org", "EXAMPLE.COM"));
+    assertEquals(handler.validate("ya29.a0-access-token").getUser(), "bob@example.org");
+  }
+
+  @Test
+  public void testWithoutHostedDomainThereIsNoUserInfoCall() {
+    _google.answer("/tokeninfo", 200, info(CLIENT, "carol@gmail.example", "true", 1800));
+    assertEquals(handler(null).validate("ya29.a0-access-token").getUser(), "carol@gmail.example");
+    assertEquals(_google._requests.size(), 1);
   }
 
   @Test
@@ -89,6 +135,7 @@ public class GoogleTokenHandlerTest {
     _google.answer("/tokeninfo", 200, info(CLIENT, "alice@example.com", "false", 1800));
     assertRejected(handler, "no verified email");
     _google.answer("/tokeninfo", 200, info(CLIENT, "mallory@example.com.evil.test", "true", 1800));
+    _google.answer("/userinfo", 200, userInfo("mallory@example.com.evil.test", "example.com.evil.test"));
     assertRejected(handler, "domain");
     _google.answer("/tokeninfo", 200, info(CLIENT, "alice@example.com", "true", 0));
     assertRejected(handler, "expired");

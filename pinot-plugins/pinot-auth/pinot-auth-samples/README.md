@@ -29,7 +29,7 @@ samples are yours to change.
 |---|---|
 | `CustomIdpTokenHandler` | Validates tokens of an in-house provider: HMAC-signed JWT (shared secret), optional validation call, user / groups lookup, JSON mapping, error handling. Heavily commented. |
 | `CustomIdpTokenSource` | Gets tokens for Pinot's own calls between roles from a non-standard token endpoint (form or JSON request). |
-| `GoogleTokenHandler` | Google access tokens (`ya29.…`, opaque) through Google's token-info endpoint; the pattern for any provider with opaque tokens and a token-info call. |
+| `GoogleTokenHandler` | Google access tokens (`ya29.…`, opaque) through Google's token-info endpoint (and, with `hosted.domain`, the user-info endpoint for the Workspace domain `hd`); the pattern for any provider with opaque tokens and a token-info call. |
 | `support/Json`, `support/JsonMapping` | A small JSON reader and dotted-path mapping, so the samples need only the JDK. |
 | `support/HttpCalls`, `support/Jwts` | Provider calls with timeouts and size cap; HMAC JWT parsing and verification. |
 | `src/test/…` | Tests against a mock identity provider (valid, invalid, expired, revoked, provider down, slow), and a test that loads the packed jar through the `java` handler type. |
