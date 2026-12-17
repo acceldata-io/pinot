@@ -20,6 +20,7 @@ package org.apache.pinot.plugin.auth.ldap;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -71,8 +72,8 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 ///   credential store alias `truststore.password.alias`) or the JVM's default trust store, and the host name must match
 ///   the certificate.
 /// - Failover: `urls` is a comma-separated list; the servers are tried in order until one accepts the connection,
-///   each within `connect.timeout.ms` (default 5000); answers must come within `read.timeout.ms` (default 10000). A
-///   wrong password is never retried on another server.
+///   each within `connect.timeout.ms` (default 5000); answers must come within `read.timeout.ms` (default 10000),
+///   which also bounds each read of the StartTLS handshake. A wrong password is never retried on another server.
 /// - `bind.mode=search` (default): the bind account (`bind.dn`, password from the credential store alias
 ///   `bind.password.alias`) searches `user.search.base` (scope `user.search.scope` = `subtree` (default) or
 ///   `one`) with `user.search.filter` (default `(uid={0})`, `{0}` = the escaped login name); exactly one entry must
@@ -687,14 +688,17 @@ final class LdapDirectory {
       context = new InitialLdapContext(env, null);
       if (_startTls) {
         StartTlsResponse tls = (StartTlsResponse) context.extendedOperation(new StartTlsRequest());
+        // JNDI's timeouts do not cover the TLS handshake: a server that stalls in it would hold this thread
+        LdapSocketFactory handshake = LdapSocketFactory.forStartTls(
+            _sslFactory != null ? _sslFactory : (SSLSocketFactory) SSLSocketFactory.getDefault(), _readTimeoutMs);
         try {
-          if (_sslFactory != null) {
-            tls.negotiate(_sslFactory);
-          } else {
-            tls.negotiate();
-          }
+          tls.negotiate(handshake);
         } catch (IOException e) {
-          throw new CommunicationException("StartTLS failed: " + e.getMessage());
+          CommunicationException failed = new CommunicationException("StartTLS failed: " + e.getMessage());
+          failed.setRootCause(e);
+          throw failed;
+        } finally {
+          handshake.restoreTimeout();
         }
         context.addToEnvironment(Context.SECURITY_AUTHENTICATION, "simple");
         context.addToEnvironment(Context.SECURITY_PRINCIPAL, name);
@@ -725,6 +729,9 @@ final class LdapDirectory {
   /// Why a connection or a lookup failed, for the log: a TLS failure (untrusted certificate, host name mismatch, empty
   /// trust store) is reported as such, not as an unreachable server, so the trust store can be checked first.
   static String reason(NamingException e) {
+    if (cause(e, SocketTimeoutException.class) != null) {
+      return "no answer in time (connect.timeout.ms, read.timeout.ms)";
+    }
     Throwable tls = tlsCause(e);
     if (tls != null) {
       return "TLS handshake failed: " + rootMessage(tls) + "; check the server certificate and its host name against "
@@ -738,10 +745,19 @@ final class LdapDirectory {
 
   @Nullable
   private static Throwable tlsCause(Throwable e) {
+    return cause(e, javax.net.ssl.SSLException.class, java.security.cert.CertificateException.class);
+  }
+
+  /// The first exception of one of the types in the cause chain of `e` (`e` included).
+  @SafeVarargs
+  @Nullable
+  private static Throwable cause(Throwable e, Class<? extends Throwable>... types) {
     Set<Throwable> seen = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     for (Throwable t = e; t != null && seen.add(t); t = next(t)) {
-      if (t instanceof javax.net.ssl.SSLException || t instanceof java.security.cert.CertificateException) {
-        return t;
+      for (Class<? extends Throwable> type : types) {
+        if (type.isInstance(t)) {
+          return t;
+        }
       }
     }
     return null;

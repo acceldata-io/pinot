@@ -21,6 +21,7 @@ package org.apache.pinot.plugin.auth.ldap;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.Socket;
+import javax.annotation.Nullable;
 import javax.net.SocketFactory;
 import javax.net.ssl.SSLSocketFactory;
 
@@ -31,19 +32,49 @@ import javax.net.ssl.SSLSocketFactory;
 /// creation, so several authenticators (or tests) with different truststores do not interfere.
 ///
 /// Host name verification stays on: JNDI sets the `LDAPS` endpoint identification on the sockets it gets from here.
+///
+/// StartTLS: [#forStartTls] gives the factory `StartTlsResponse.negotiate` layers TLS over the open connection with.
+/// JNDI's connect and read timeouts do not cover that handshake (it reads the socket directly, in the calling thread),
+/// so this factory bounds it with a socket read timeout; [#restoreTimeout] puts the socket's own timeout back after
+/// the handshake, for JNDI's reader thread, which waits on the socket for as long as the connection is open.
 public final class LdapSocketFactory extends SSLSocketFactory {
   private static final ThreadLocal<SSLSocketFactory> CURRENT = new ThreadLocal<>();
 
   private final SSLSocketFactory _delegate;
+  /// StartTLS only: read timeout of the handshake, in milliseconds (0: none)
+  private final int _handshakeTimeoutMs;
+  /// StartTLS only: the plain socket TLS was layered over, and its read timeout before the handshake
+  @Nullable
+  private Socket _layered;
+  private int _layeredTimeoutMs;
 
-  private LdapSocketFactory(SSLSocketFactory delegate) {
+  private LdapSocketFactory(SSLSocketFactory delegate, int handshakeTimeoutMs) {
     _delegate = delegate;
+    _handshakeTimeoutMs = handshakeTimeoutMs;
   }
 
   /// Called by JNDI.
   public static SocketFactory getDefault() {
     SSLSocketFactory current = CURRENT.get();
-    return new LdapSocketFactory(current != null ? current : (SSLSocketFactory) SSLSocketFactory.getDefault());
+    return new LdapSocketFactory(current != null ? current : (SSLSocketFactory) SSLSocketFactory.getDefault(), 0);
+  }
+
+  /// A factory for one StartTLS negotiation: the TLS handshake over the connection's socket must complete within
+  /// `handshakeTimeoutMs` (0: no limit), else it fails with a `SocketTimeoutException`.
+  static LdapSocketFactory forStartTls(SSLSocketFactory delegate, int handshakeTimeoutMs) {
+    return new LdapSocketFactory(delegate, handshakeTimeoutMs);
+  }
+
+  /// After a StartTLS negotiation: the read timeout of the connection's socket as it was before the handshake.
+  void restoreTimeout() {
+    Socket layered = _layered;
+    if (layered != null && !layered.isClosed()) {
+      try {
+        layered.setSoTimeout(_layeredTimeoutMs);
+      } catch (IOException e) {
+        // The socket is broken: the connection fails on its next use
+      }
+    }
   }
 
   static void set(SSLSocketFactory factory) {
@@ -73,6 +104,12 @@ public final class LdapSocketFactory extends SSLSocketFactory {
   @Override
   public Socket createSocket(Socket socket, String host, int port, boolean autoClose)
       throws IOException {
+    if (_handshakeTimeoutMs > 0) {
+      // The TLS layer reads the plain socket: its read timeout bounds the handshake
+      _layeredTimeoutMs = socket.getSoTimeout();
+      _layered = socket;
+      socket.setSoTimeout(_handshakeTimeoutMs);
+    }
     return _delegate.createSocket(socket, host, port, autoClose);
   }
 
