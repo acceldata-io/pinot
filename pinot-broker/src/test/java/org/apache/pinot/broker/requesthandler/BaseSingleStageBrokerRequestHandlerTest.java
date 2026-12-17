@@ -31,6 +31,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
+import javax.annotation.Nullable;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.Response;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
@@ -47,6 +48,7 @@ import org.apache.pinot.common.request.Expression;
 import org.apache.pinot.common.request.PinotQuery;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
+import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.core.routing.RoutingTable;
 import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.core.routing.TableRouteInfo;
@@ -412,6 +414,23 @@ public class BaseSingleStageBrokerRequestHandlerTest {
   }
 
   @Test
+  public void testRowFilterAppliedWithExpressionOverride()
+      throws Exception {
+    // The table rewrites UPPER(levelId) to the derived column levelIdUpper. The override is applied to the query sent
+    // to the servers after the row filter is added to its filter.
+    Map<Expression, Expression> expressionOverrides = Map.of(CalciteSqlParser.compileToExpression("UPPER(levelId)"),
+        RequestUtils.getIdentifierExpression("levelIdUpper"));
+    PinotQuery serverQuery = runAndCaptureServerQuery(
+        "SELECT lotId FROM " + RLS_TABLE + " WHERE UPPER(levelId) = 'A' LIMIT 10", expressionOverrides);
+    assertHasRowFilter(serverQuery);
+    String filter = serverQuery.getFilterExpression().toString();
+    Assert.assertTrue(filter.contains("levelIdUpper"), "The expression override was not applied: " + filter);
+
+    // A query without a filter of its own: the filter sent to the servers is the row filter alone
+    assertHasRowFilter(runAndCaptureServerQuery("SELECT lotId FROM " + RLS_TABLE + " LIMIT 10", expressionOverrides));
+  }
+
+  @Test
   public void testApplyRowFiltersToServerQueryRefusesOtherTable() {
     PinotQuery serverQuery = CalciteSqlParser.compileToPinotQuery("SELECT lotId FROM otherTable");
     Assert.assertThrows(IllegalStateException.class,
@@ -545,10 +564,19 @@ public class BaseSingleStageBrokerRequestHandlerTest {
   /// Runs the query as a row-filtered principal and returns the query that would be sent to the servers
   private static PinotQuery runAndCaptureServerQuery(String query)
       throws Exception {
+    return runAndCaptureServerQuery(query, null);
+  }
+
+  /// Same as {@link #runAndCaptureServerQuery(String)}, for a table with the given expression overrides
+  private static PinotQuery runAndCaptureServerQuery(String query,
+      @Nullable Map<Expression, Expression> expressionOverrides)
+      throws Exception {
     AtomicReference<BrokerRequest> serverRequest = new AtomicReference<>();
+    TableCache tableCache = mock(TableCache.class);
     BaseSingleStageBrokerRequestHandler requestHandler =
-        newRowFilteredRequestHandler(mock(TableCache.class), mock(QueryQuotaManager.class), serverRequest, RLS_TABLE,
+        newRowFilteredRequestHandler(tableCache, mock(QueryQuotaManager.class), serverRequest, RLS_TABLE,
             table -> true);
+    when(tableCache.getExpressionOverrideMap(anyString())).thenReturn(expressionOverrides);
     BrokerResponse response = requestHandler.handleRequest(query);
     BrokerRequest sent = serverRequest.get();
     Assert.assertNotNull(sent, "The query was not sent to the servers: " + response.toJsonString());
