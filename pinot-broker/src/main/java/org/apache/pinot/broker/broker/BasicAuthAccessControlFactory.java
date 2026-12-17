@@ -27,12 +27,17 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 import javax.ws.rs.NotAuthorizedException;
+import javax.ws.rs.core.HttpHeaders;
 import org.apache.pinot.broker.api.AccessControl;
 import org.apache.pinot.common.auth.BasicAuthTokenUtils;
 import org.apache.pinot.common.request.BrokerRequest;
 import org.apache.pinot.core.auth.BasicAuthPrincipal;
 import org.apache.pinot.core.auth.BasicAuthPrincipalUtils;
+import org.apache.pinot.core.auth.TargetType;
+import org.apache.pinot.core.auth.authz.ActionPermissions;
+import org.apache.pinot.plugin.auth.spi.Permission;
 import org.apache.pinot.spi.auth.AuthorizationResult;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
 import org.apache.pinot.spi.auth.TableRowColAccessResult;
@@ -51,6 +56,13 @@ import org.apache.pinot.spi.env.PinotConfiguration;
  *     pinot.broker.access.control.principals.user456.password=kindasecret
  *     pinot.broker.access.control.principals.user456.tables=stuff,lessImportantStuff
  * </pre>
+ *
+ * <p>Cluster-level broker APIs (see {@link #hasClusterAccess}) need the permission native authorization requires for
+ * them. The administrative ones (loggers, log files, application configs, resource-usage debug and any API without a
+ * permission mapping) need {@code admin}: a principal with a {@code permissions} list must include {@code admin} (or
+ * {@code all}) in it to use them, for example
+ * {@code pinot.broker.access.control.principals.ops.permissions=read,admin}. A principal without a
+ * {@code permissions} list keeps every permission.
  */
 public class BasicAuthAccessControlFactory extends AccessControlFactory {
   private static final String PREFIX = "principals";
@@ -70,6 +82,41 @@ public class BasicAuthAccessControlFactory extends AccessControlFactory {
   @Override
   public AccessControl create() {
     return _accessControl;
+  }
+
+  /// Whether a principal may perform a cluster-level action (an API with `@Authorize(targetType = CLUSTER)`, such as
+  /// listing stored cursor results or deleting another user's). The action requires the permission that native
+  /// authorization requires for it ([ActionPermissions]); an action without a mapping requires `admin`. The principal
+  /// must not be limited to some tables, since these APIs act on the whole broker, and must hold the required
+  /// permission, `admin` or `all`, or have no `permissions` list (which has always meant every permission). An action
+  /// that native authorization grants to any authenticated principal is allowed.
+  static boolean hasClusterAccess(BasicAuthPrincipal principal, String action) {
+    return hasClusterAccess(principal, false, action);
+  }
+
+  /// Same as [#hasClusterAccess(BasicAuthPrincipal, String)], where `adminRole` is whether the principal holds the
+  /// administrator role outside its permissions list (a ZooKeeper user with role `ADMIN`, whose permissions list can
+  /// only hold CREATE, READ, UPDATE and DELETE). The role counts as the `admin` permission; it does not lift the table
+  /// scope rule.
+  static boolean hasClusterAccess(BasicAuthPrincipal principal, boolean adminRole, String action) {
+    ActionPermissions.Requirement requirement = ActionPermissions.get(TargetType.CLUSTER, action);
+    if (requirement != null && requirement.isAuthenticatedOnly()) {
+      return true;
+    }
+    if (!principal.hasUnrestrictedTableAccess()) {
+      return false;
+    }
+    Permission required = requirement != null ? requirement.getPermission() : Permission.ADMIN;
+    // hasPermission is also true for a principal without a permissions list
+    return adminRole || principal.hasPermission(Permission.ADMIN.name())
+        || principal.hasPermission(Permission.ALL.name())
+        || principal.hasPermission(required.name());
+  }
+
+  /// Authorization header values of a REST request; empty when there are none.
+  static Collection<String> authorizationTokens(@Nullable HttpHeaders httpHeaders) {
+    List<String> tokens = httpHeaders != null ? httpHeaders.getRequestHeader(HttpHeaders.AUTHORIZATION) : null;
+    return tokens != null ? tokens : List.of();
   }
 
   /**
@@ -157,6 +204,17 @@ public class BasicAuthAccessControlFactory extends AccessControlFactory {
       return tableRowColAccessResult;
     }
 
+    /// Cluster-level actions are decided by [#hasClusterAccess]. Table access is decided by the authorize methods.
+    @Override
+    public boolean hasAccess(@Nullable HttpHeaders httpHeaders, TargetType targetType, String targetId,
+        String action) {
+      if (targetType != TargetType.CLUSTER) {
+        return true;
+      }
+      return hasClusterAccess(getPrincipalOpt(authorizationTokens(httpHeaders))
+          .orElseThrow(() -> new NotAuthorizedException("Basic")), action);
+    }
+
     /// Each configured principal has its own name and password, so the name identifies the authenticated principal.
     @Override
     public String getPrincipalName(RequesterIdentity requesterIdentity) {
@@ -164,8 +222,11 @@ public class BasicAuthAccessControlFactory extends AccessControlFactory {
     }
 
     private Optional<BasicAuthPrincipal> getPrincipalOpt(RequesterIdentity requesterIdentity) {
-      Collection<String> tokens = extractAuthorizationTokens(requesterIdentity);
-      if (tokens.isEmpty()) {
+      return getPrincipalOpt(extractAuthorizationTokens(requesterIdentity));
+    }
+
+    private Optional<BasicAuthPrincipal> getPrincipalOpt(Collection<String> tokens) {
+      if (tokens == null || tokens.isEmpty()) {
         return Optional.empty();
       }
       return tokens.stream().map(BasicAuthTokenUtils::normalizeBase64Token)

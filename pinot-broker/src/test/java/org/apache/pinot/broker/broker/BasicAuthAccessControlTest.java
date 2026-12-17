@@ -22,15 +22,21 @@ import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.Multimap;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import javax.ws.rs.WebApplicationException;
+import javax.ws.rs.core.HttpHeaders;
 import org.apache.pinot.broker.api.AccessControl;
 import org.apache.pinot.broker.api.HttpRequesterIdentity;
+import org.apache.pinot.common.auth.BasicAuthTokenUtils;
 import org.apache.pinot.common.request.BrokerRequest;
 import org.apache.pinot.common.request.QuerySource;
+import org.apache.pinot.core.auth.Actions;
+import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.spi.auth.AuthorizationResult;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
@@ -49,7 +55,21 @@ public class BasicAuthAccessControlTest {
   @BeforeClass
   public void setup() {
     Map<String, Object> config = new HashMap<>();
-    config.put("principals", "admin,user");
+    config.put("principals", "admin,user,reader,boss,updater,scopedReader,scopedAdmin,crud");
+    config.put("principals.crud.password", "crud");
+    config.put("principals.crud.permissions", "read,create,update,delete");
+    config.put("principals.updater.password", "updater");
+    config.put("principals.updater.permissions", "update");
+    config.put("principals.scopedReader.password", "scopedReader");
+    config.put("principals.scopedReader.permissions", "read");
+    config.put("principals.scopedReader.tables", "lessImportantStuff");
+    config.put("principals.scopedAdmin.password", "scopedAdmin");
+    config.put("principals.scopedAdmin.permissions", "admin");
+    config.put("principals.scopedAdmin.tables", "lessImportantStuff");
+    config.put("principals.reader.password", "reader");
+    config.put("principals.reader.permissions", "read");
+    config.put("principals.boss.password", "boss");
+    config.put("principals.boss.permissions", "read,admin");
     config.put("principals.admin.password", "verysecret");
     config.put("principals.user.password", "secret");
     config.put("principals.user.tables", "lessImportantStuff,lesserImportantStuff,leastImportantStuff");
@@ -216,5 +236,65 @@ public class BasicAuthAccessControlTest {
     HttpRequesterIdentity identity = new HttpRequesterIdentity();
     identity.setHttpHeaders(headers);
     return identity;
+  }
+  /// Cluster-level actions need the permission native authorization requires for them, and cluster scope.
+  @Test
+  public void testClusterAccess() {
+    String legacy = TOKEN_ADMIN; // no permissions list, no table restriction
+    String tableScoped = TOKEN_USER; // no permissions list, limited to some tables
+    String reader = token("reader");
+    String updater = token("updater");
+    String admin = token("boss"); // read,admin
+    String scopedReader = token("scopedReader");
+    String scopedAdmin = token("scopedAdmin");
+
+    List<String> readActions = List.of(Actions.Cluster.GET_HEALTH, Actions.Cluster.GET_INSTANCE,
+        Actions.Cluster.GET_RUNNING_QUERY, Actions.Cluster.GET_RESPONSE_STORE, Actions.Cluster.GET_SERVER_ROUTING_STATS,
+        Actions.Cluster.GET_APPLICATION_QUERY_QUOTA);
+    List<String> updateActions = List.of(Actions.Cluster.DELETE_RESPONSE_STORE, Actions.Cluster.CANCEL_QUERY);
+    List<String> adminActions = List.of(Actions.Cluster.GET_LOGGER, Actions.Cluster.UPDATE_LOGGER,
+        Actions.Cluster.GET_LOG_FILE, Actions.Cluster.GET_APP_CONFIG, Actions.Cluster.DEBUG_RESOURCE_USAGE,
+        "SomeUnmappedAction");
+    for (String action : readActions) {
+      assertClusterAccess(action, true, legacy, reader, admin);
+      assertClusterAccess(action, false, tableScoped, updater, scopedReader, scopedAdmin);
+    }
+    for (String action : updateActions) {
+      assertClusterAccess(action, true, legacy, updater, admin);
+      assertClusterAccess(action, false, tableScoped, reader, scopedReader, scopedAdmin);
+    }
+    for (String action : adminActions) {
+      assertClusterAccess(action, true, legacy, admin);
+      // a static principal needs admin (or all) in its permissions list: read,create,update,delete is not enough
+      assertClusterAccess(action, false, tableScoped, reader, updater, scopedReader, scopedAdmin, token("crud"));
+    }
+
+    // Table-level checks are left to the authorize methods
+    Assert.assertTrue(_accessControl.hasAccess(httpHeaders(TOKEN_USER), TargetType.TABLE, "veryImportantStuff",
+        Actions.Table.QUERY));
+
+    WebApplicationException e = Assert.expectThrows(WebApplicationException.class,
+        () -> hasClusterAccess("Basic dXNlcjp3cm9uZw", Actions.Cluster.GET_HEALTH)); // user:wrong
+    Assert.assertEquals(e.getResponse().getStatus(), 401);
+  }
+
+  private static String token(String name) {
+    return BasicAuthTokenUtils.toBasicAuthToken(name, name);
+  }
+
+  private void assertClusterAccess(String action, boolean expected, String... tokens) {
+    for (String token : tokens) {
+      Assert.assertEquals(hasClusterAccess(token, action), expected, action + " for " + token);
+    }
+  }
+
+  private boolean hasClusterAccess(String token, String action) {
+    return _accessControl.hasAccess(httpHeaders(token), TargetType.CLUSTER, null, action);
+  }
+
+  static HttpHeaders httpHeaders(String token) {
+    HttpHeaders headers = Mockito.mock(HttpHeaders.class);
+    Mockito.when(headers.getRequestHeader(HttpHeaders.AUTHORIZATION)).thenReturn(List.of(token));
+    return headers;
   }
 }

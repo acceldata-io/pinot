@@ -290,4 +290,56 @@ public class ResponseStoreResourceTest {
     when(request.getRequestURL()).thenReturn(new StringBuilder("http://localhost:8099/responseStore"));
     return request;
   }
+  /// With Basic authentication listing every stored response needs READ and deleting another user's needs UPDATE, with
+  /// cluster scope.
+  @Test
+  public void testBasicAuthClusterAccess()
+      throws Exception {
+    AccessControlFactory basic = new BasicAuthAccessControlFactory();
+    basic.init(new PinotConfiguration(Map.of("principals", "admin,alice,bob,carl",
+        "principals.admin.password", "adminsecret",
+        "principals.alice.password", "alicesecret", "principals.bob.password", "bobsecret",
+        "principals.bob.tables", "myTable", "principals.carl.password", "carlsecret",
+        "principals.carl.permissions", "read")));
+    _resource._accessControlFactory = basic;
+    AccessControl accessControl = basic.create();
+    String owner = accessControl.getPrincipalName(PinotClientRequest.makeHttpIdentity(basicRequest("alice",
+        "alicesecret")));
+    when(_responseStore.readResponse(OWNED)).thenReturn(storedResponse(OWNED, owner));
+    when(_responseStore.deleteResponse(OWNED)).thenReturn(true);
+    Method list = ResponseStoreResource.class.getMethod("getResults", HttpHeaders.class);
+    Method delete = ResponseStoreResource.class.getMethod("deleteResponse", String.class, Request.class,
+        HttpHeaders.class);
+
+    // bob may query myTable but is not a cluster admin
+    HttpHeaders bob = basicHeaders("bob", "bobsecret");
+    WebApplicationException e = expectThrows(WebApplicationException.class,
+        () -> FineGrainedAuthUtils.validateFineGrainedAuth(list, mock(UriInfo.class), bob, accessControl));
+    assertEquals(e.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    assertTrue(delete.isAnnotationPresent(ManualAuthorization.class));
+    e = expectThrows(WebApplicationException.class,
+        () -> _resource.deleteResponse(OWNED, basicRequest("bob", "bobsecret"), bob));
+    assertEquals(e.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+
+    // carl may read cluster metadata (the list needs READ) but not delete another user's results (needs UPDATE)
+    HttpHeaders carl = basicHeaders("carl", "carlsecret");
+    FineGrainedAuthUtils.validateFineGrainedAuth(list, mock(UriInfo.class), carl, accessControl);
+    e = expectThrows(WebApplicationException.class,
+        () -> _resource.deleteResponse(OWNED, basicRequest("carl", "carlsecret"), carl));
+    assertEquals(e.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    verify(_responseStore, never()).deleteResponse(anyString());
+
+    // A principal without permissions list and table restriction is a cluster admin
+    HttpHeaders admin = basicHeaders("admin", "adminsecret");
+    FineGrainedAuthUtils.validateFineGrainedAuth(list, mock(UriInfo.class), admin, accessControl);
+    _resource.deleteResponse(OWNED, basicRequest("admin", "adminsecret"), admin);
+    verify(_responseStore).deleteResponse(OWNED);
+  }
+
+  private static HttpHeaders basicHeaders(String user, String password) {
+    HttpHeaders headers = mock(HttpHeaders.class);
+    when(headers.getRequestHeader(HttpHeaders.AUTHORIZATION)).thenReturn(
+        List.of(BasicAuthTokenUtils.toBasicAuthToken(user, password)));
+    return headers;
+  }
 }
