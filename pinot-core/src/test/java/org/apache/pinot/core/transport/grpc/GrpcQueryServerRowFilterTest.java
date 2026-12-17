@@ -25,6 +25,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -75,6 +76,7 @@ import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 
@@ -118,8 +120,9 @@ public class GrpcQueryServerRowFilterTest {
     driver.build();
     _segment = ImmutableSegmentLoader.load(new File(INDEX_DIR, SEGMENT_NAME), ReadMode.mmap);
 
-    // The native authorizer: alice reads orders restricted to the south region and payments with a filter that does
-    // not parse; bob reads everything; svc-pinot is a service account
+    // The native authorizer: alice reads orders and the dimension table dimfiltered restricted to the south region,
+    // payments with a filter that does not parse, customers and the dimension table dim without filters, and no other
+    // table (e.g. secret); bob reads everything; svc-pinot is a service account
     Map<String, Object> settings = TestAuth.settings();
     settings.remove("pinot.authz.native.authorizer.class");
     settings.put("pinot.authz.mode", "native");
@@ -127,9 +130,10 @@ public class GrpcQueryServerRowFilterTest {
     settings.put("pinot.authz.native.rules", "filtered,all");
     settings.put("pinot.authz.native.rule.filtered.users", "alice,svc-pinot");
     settings.put("pinot.authz.native.rule.filtered.permissions", "READ");
-    settings.put("pinot.authz.native.rule.filtered.tables", "orders,payments,customers");
+    settings.put("pinot.authz.native.rule.filtered.tables", "orders,payments,customers,dim,dimfiltered");
     settings.put("pinot.authz.native.rule.filtered.rowFilter.orders", "region = 'south'");
     settings.put("pinot.authz.native.rule.filtered.rowFilter.payments", "region = = 'south'");
+    settings.put("pinot.authz.native.rule.filtered.rowFilter.dimfiltered", "region = 'south'");
     settings.put("pinot.authz.native.rule.all.users", "bob");
     settings.put("pinot.authz.native.rule.all.permissions", "READ");
     settings.put("pinot.authz.native.rule.all.tables", "*");
@@ -221,6 +225,68 @@ public class GrpcQueryServerRowFilterTest {
   }
 
   @Test
+  public void testEveryTableTheQueryReadsIsAuthorized()
+      throws Exception {
+    // A LOOKUP of a dimension table the requester may not read
+    String lookupSecret = "SELECT id, LOOKUP('secret', 'region', 'id', id) FROM customers_OFFLINE LIMIT 10";
+    assertEquals(expectRefused(() -> submit("alice", lookupSecret)).getStatus().getCode(), Status.Code.NOT_FOUND);
+    // Also nested in another function
+    String nested = "SELECT id FROM customers_OFFLINE WHERE UPPER(LOOKUP('secret', 'region', 'id', id)) = 'A' LIMIT 10";
+    assertEquals(expectRefused(() -> submit("alice", nested)).getStatus().getCode(), Status.Code.NOT_FOUND);
+    // A LOOKUP of a dimension table with row filters for the requester: LOOKUP cannot apply them
+    String lookupFiltered = "SELECT id, LOOKUP('dimfiltered', 'region', 'id', id) FROM customers_OFFLINE LIMIT 10";
+    StatusException e = expectRefused(() -> submit("alice", lookupFiltered));
+    assertEquals(e.getStatus().getCode(), Status.Code.PERMISSION_DENIED);
+    assertFalse(e.getStatus().getDescription().contains("south"), "the row filter is not shown to the client");
+    // Segments of a table the requester may not read, or that has row filters for the requester
+    String plain = "SELECT id FROM customers_OFFLINE LIMIT 10";
+    assertEquals(expectRefused(() -> submit("alice", plain, "secret_OFFLINE")).getStatus().getCode(),
+        Status.Code.NOT_FOUND);
+    assertEquals(expectRefused(() -> submit("alice", plain, "dimfiltered_OFFLINE")).getStatus().getCode(),
+        Status.Code.PERMISSION_DENIED);
+    // Readable segment tables are allowed
+    assertEquals(regions(submit("alice", "SELECT id, region FROM customers_OFFLINE LIMIT 100", "dim_OFFLINE")),
+        List.of("east", "north", "south"));
+  }
+
+  @Test
+  public void testOtherTablesOfAllowedRequesters() {
+    PinotQuery lookups = CalciteSqlParser.compileToPinotQuery(
+        "SELECT LOOKUP('dim', 'region', 'id', id), LOOKUP('dimfiltered', 'region', 'id', id) FROM orders LIMIT 1");
+    ServerRequest withSegments = ServerRequest.newBuilder()
+        .addTableSegmentsInfo(TableSegmentsInfo.newBuilder().setTableName("secret_OFFLINE").addSegments("s"))
+        .build();
+    for (String user : List.of("bob", "svc-pinot")) {
+      assertNull(_server.authorizeOtherTables(identity(user), withSegments, lookups), user);
+    }
+    // A readable dimension table without row filters
+    PinotQuery lookupDim = CalciteSqlParser.compileToPinotQuery(
+        "SELECT LOOKUP('dim', 'region', 'id', id) FROM customers LIMIT 1");
+    assertNull(_server.authorizeOtherTables(identity("alice"), ServerRequest.getDefaultInstance(), lookupDim));
+  }
+
+  @Test
+  public void testLookupTableNames() {
+    PinotQuery query = CalciteSqlParser.compileToPinotQuery("SELECT LOOKUP('a', 'x', 'id', LOOKUP('b', 'id', 'k', k)), "
+        + "COUNT(*) FROM t WHERE LOOKUP('c', 'x', 'id', id) = 1 "
+        + "GROUP BY LOOKUP('a', 'x', 'id', LOOKUP('b', 'id', 'k', k))"
+        + " HAVING MAX(LOOKUP('d', 'x', 'id', id)) > 1 ORDER BY MIN(LOOKUP('f', 'x', 'id', id)) LIMIT 1");
+    assertEquals(GrpcQueryServer.getLookupTableNames(query), Set.of("a", "b", "c", "d", "f"));
+
+    // In expression override hints (a crafted broker request) and in any spelling of the function name
+    PinotQuery withHints = CalciteSqlParser.compileToPinotQuery("SELECT id FROM t LIMIT 1");
+    Expression lookup = RequestUtils.getFunctionExpression("LOOK_UP", RequestUtils.getLiteralExpression("e"),
+        RequestUtils.getLiteralExpression("x"), RequestUtils.getLiteralExpression("id"),
+        RequestUtils.getIdentifierExpression("id"));
+    withHints.putToExpressionOverrideHints(RequestUtils.getIdentifierExpression("id"), lookup);
+    assertEquals(GrpcQueryServer.getLookupTableNames(withHints), Set.of("e"));
+
+    // A table that is not a string literal cannot be authorized
+    PinotQuery notLiteral = CalciteSqlParser.compileToPinotQuery("SELECT LOOKUP(name, 'x', 'id', id) FROM t LIMIT 1");
+    assertThrows(IllegalArgumentException.class, () -> GrpcQueryServer.getLookupTableNames(notLiteral));
+  }
+
+  @Test
   public void testSegmentDataAccessStaysRefusedToRowFilteredRequesters() {
     assertFalse(_accessControl.hasDataAccess(identity("alice"), "orders_OFFLINE"));
     assertTrue(_accessControl.hasDataAccess(identity("bob"), "orders_OFFLINE"));
@@ -231,16 +297,21 @@ public class GrpcQueryServerRowFilterTest {
     return new GrpcRequesterIdentity(Map.of("authorization", "Bearer " + user));
   }
 
-  /// Submits the query as the given user and returns the data the server sends back
-  private DataTable submit(String user, String sql)
+  /// Submits the query as the given user, with segments of the given other tables, and returns the data the server
+  /// sends back
+  private DataTable submit(String user, String sql, String... segmentTables)
       throws Exception {
-    ServerRequest request = ServerRequest.newBuilder()
+    ServerRequest.Builder requestBuilder = ServerRequest.newBuilder()
         .putMetadata(Request.MetadataKeys.REQUEST_ID, "1")
         .putMetadata(Request.MetadataKeys.PAYLOAD_TYPE, Request.PayloadType.SQL)
         .putMetadata("authorization", "Bearer " + user)
         .setSql(sql)
-        .addSegments(SEGMENT_NAME)
-        .build();
+        .addSegments(SEGMENT_NAME);
+    for (String segmentTable : segmentTables) {
+      requestBuilder.addTableSegmentsInfo(
+          TableSegmentsInfo.newBuilder().setTableName(segmentTable).addSegments(SEGMENT_NAME));
+    }
+    ServerRequest request = requestBuilder.build();
     RecordingObserver observer = new RecordingObserver();
     _server.submit(request, observer);
     if (observer._error != null) {

@@ -36,18 +36,22 @@ import io.grpc.netty.shaded.io.netty.handler.ssl.SslProvider;
 import io.grpc.netty.shaded.io.netty.util.internal.PlatformDependent;
 import io.grpc.stub.StreamObserver;
 import java.io.IOException;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
 import javax.ws.rs.NotAuthorizedException;
 import nl.altindag.ssl.SSLFactory;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.pinot.common.config.GrpcConfig;
 import org.apache.pinot.common.config.TlsConfig;
 import org.apache.pinot.common.datatable.DataTable;
+import org.apache.pinot.common.function.TransformFunctionType;
 import org.apache.pinot.common.metrics.ServerGauge;
 import org.apache.pinot.common.metrics.ServerMeter;
 import org.apache.pinot.common.metrics.ServerMetrics;
@@ -55,13 +59,19 @@ import org.apache.pinot.common.metrics.ServerTimer;
 import org.apache.pinot.common.proto.PinotQueryServerGrpc;
 import org.apache.pinot.common.proto.Server.ServerRequest;
 import org.apache.pinot.common.proto.Server.ServerResponse;
+import org.apache.pinot.common.proto.Server.TableSegmentsInfo;
 import org.apache.pinot.common.request.DataSource;
+import org.apache.pinot.common.request.Expression;
+import org.apache.pinot.common.request.ExpressionType;
+import org.apache.pinot.common.request.Function;
+import org.apache.pinot.common.request.Literal;
 import org.apache.pinot.common.request.PinotQuery;
 import org.apache.pinot.common.utils.tls.PinotInsecureMode;
 import org.apache.pinot.common.utils.tls.RenewableTlsUtils;
 import org.apache.pinot.common.utils.tls.TlsUtils;
 import org.apache.pinot.core.operator.blocks.InstanceResponseBlock;
 import org.apache.pinot.core.operator.streaming.StreamingResponseUtils;
+import org.apache.pinot.core.operator.transform.function.TransformFunctionFactory;
 import org.apache.pinot.core.query.executor.QueryExecutor;
 import org.apache.pinot.core.query.logger.ServerQueryLogger;
 import org.apache.pinot.core.query.request.ServerQueryRequest;
@@ -82,6 +92,8 @@ import org.slf4j.LoggerFactory;
 
 // TODO: Plug in QueryScheduler
 public class GrpcQueryServer extends PinotQueryServerGrpc.PinotQueryServerImplBase {
+  private static final String LOOKUP_FUNCTION_NAME =
+      TransformFunctionFactory.canonicalize(TransformFunctionType.LOOKUP.getName());
   private static final Logger LOGGER = LoggerFactory.getLogger(GrpcQueryServer.class);
   // the key is the hashCode of the TlsConfig, the value is the SslContext
   // We don't use TlsConfig as the map key because the TlsConfig is mutable, which means the hashCode can change. If the
@@ -231,6 +243,115 @@ public class GrpcQueryServer extends PinotQueryServerGrpc.PinotQueryServerImplBa
     }
   }
 
+  private void refuseNoAccess(StreamObserver<ServerResponse> responseObserver, ServerQueryRequest queryRequest,
+      String tableName) {
+    Exception unsupportedOperationException = new UnsupportedOperationException(
+        String.format("No access to table %s while processing request %d: %s from broker: %s", tableName,
+            queryRequest.getRequestId(), queryRequest.getQueryContext(), queryRequest.getBrokerId()));
+    String exceptionMsg = String.format("Table not found: %s", tableName);
+    LOGGER.error(exceptionMsg, unsupportedOperationException);
+    _serverMetrics.addMeteredGlobalValue(ServerMeter.NO_TABLE_ACCESS, 1);
+    responseObserver.onError(
+        Status.NOT_FOUND.withDescription(exceptionMsg).withCause(unsupportedOperationException).asException());
+  }
+
+  /// Authorizes the tables a query reads besides the queried table: the tables of its segments
+  /// ([ServerRequest#getTableSegmentsInfoList]) and the dimension tables of its `LOOKUP` calls. Row filters can only
+  /// be applied to the queried table, so a requester with row filters on any of these tables is refused.
+  ///
+  /// @return the status refusing the query, or `null` if every table may be read
+  /// @throws NotAuthorizedException if the request has no acceptable credential
+  @Nullable
+  @VisibleForTesting
+  Status authorizeOtherTables(GrpcRequesterIdentity requestIdentity, ServerRequest request, PinotQuery pinotQuery) {
+    for (TableSegmentsInfo tableSegmentsInfo : request.getTableSegmentsInfoList()) {
+      String tableName = tableSegmentsInfo.getTableName();
+      TableRowColAccessResult access = _accessControl.authorizeQuery(requestIdentity, tableName);
+      if (access == null) {
+        return Status.NOT_FOUND.withDescription("Table not found: " + tableName);
+      }
+      if (!access.getRLSFilters().orElse(List.of()).isEmpty()) {
+        return Status.PERMISSION_DENIED.withDescription(
+            "Row filters apply to table " + tableName + ", whose segments the query reads; they cannot be applied");
+      }
+    }
+    Set<String> dimTableNames;
+    try {
+      dimTableNames = getLookupTableNames(pinotQuery);
+    } catch (IllegalArgumentException e) {
+      return Status.INVALID_ARGUMENT.withDescription(e.getMessage());
+    }
+    for (String dimTableName : dimTableNames) {
+      // The table LookupTransformFunction reads
+      String tableName = TableNameBuilder.OFFLINE.tableNameWithType(dimTableName);
+      TableRowColAccessResult access = _accessControl.authorizeQuery(requestIdentity, tableName);
+      if (access == null) {
+        return Status.NOT_FOUND.withDescription("Table not found: " + tableName);
+      }
+      if (!access.getRLSFilters().orElse(List.of()).isEmpty()) {
+        return Status.PERMISSION_DENIED.withDescription(
+            "Row filters apply to dimension table " + tableName + ", which LOOKUP cannot apply");
+      }
+    }
+    return null;
+  }
+
+  /// The dimension tables of the `LOOKUP` calls anywhere in the query, as written in the calls: in the selected,
+  /// filter, group-by, order-by and having expressions, in expression override hints and in a subquery.
+  ///
+  /// @throws IllegalArgumentException if a `LOOKUP` call does not name its table with a string literal
+  @VisibleForTesting
+  static Set<String> getLookupTableNames(PinotQuery pinotQuery) {
+    Set<String> tableNames = new HashSet<>();
+    collectLookupTableNames(pinotQuery, tableNames);
+    return tableNames;
+  }
+
+  private static void collectLookupTableNames(PinotQuery pinotQuery, Set<String> tableNames) {
+    collectLookupTableNames(pinotQuery.getSelectList(), tableNames);
+    collectLookupTableNames(pinotQuery.getFilterExpression(), tableNames);
+    collectLookupTableNames(pinotQuery.getGroupByList(), tableNames);
+    collectLookupTableNames(pinotQuery.getOrderByList(), tableNames);
+    collectLookupTableNames(pinotQuery.getHavingExpression(), tableNames);
+    Map<Expression, Expression> hints = pinotQuery.getExpressionOverrideHints();
+    if (hints != null) {
+      for (Map.Entry<Expression, Expression> hint : hints.entrySet()) {
+        collectLookupTableNames(hint.getKey(), tableNames);
+        collectLookupTableNames(hint.getValue(), tableNames);
+      }
+    }
+    DataSource dataSource = pinotQuery.getDataSource();
+    if (dataSource != null && dataSource.getSubquery() != null) {
+      collectLookupTableNames(dataSource.getSubquery(), tableNames);
+    }
+  }
+
+  private static void collectLookupTableNames(@Nullable List<Expression> expressions, Set<String> tableNames) {
+    if (expressions != null) {
+      for (Expression expression : expressions) {
+        collectLookupTableNames(expression, tableNames);
+      }
+    }
+  }
+
+  private static void collectLookupTableNames(@Nullable Expression expression, Set<String> tableNames) {
+    if (expression == null || expression.getType() != ExpressionType.FUNCTION) {
+      return;
+    }
+    Function function = expression.getFunctionCall();
+    List<Expression> operands = function.getOperands();
+    // Matched the way TransformFunctionFactory resolves function names
+    if (TransformFunctionFactory.canonicalize(function.getOperator()).equals(LOOKUP_FUNCTION_NAME)) {
+      Literal tableName = operands != null && !operands.isEmpty() ? operands.get(0).getLiteral() : null;
+      if (tableName == null || !tableName.isSetStringValue()) {
+        throw new IllegalArgumentException("LOOKUP must name its dimension table with a string literal");
+      }
+      tableNames.add(tableName.getStringValue());
+    }
+    // A LOOKUP may be nested in the arguments of another function, including another LOOKUP
+    collectLookupTableNames(operands, tableNames);
+  }
+
   /// Restricts the query of a gRPC request to the requester's row filters on the queried table: their conjunction is
   /// ANDed into the query's filter, as the broker does for its queries.
   ///
@@ -290,26 +411,29 @@ public class GrpcQueryServer extends PinotQueryServerGrpc.PinotQueryServerImplBa
       return;
     }
 
-    // Table level access control
+    // Table level access control: every table the query reads
     GrpcRequesterIdentity requestIdentity = new GrpcRequesterIdentity(request.getMetadataMap());
     TableRowColAccessResult queryAccess;
+    Status otherTablesRefusal = null;
     try {
       queryAccess = _accessControl.authorizeQuery(requestIdentity, queryRequest.getTableNameWithType());
+      if (queryAccess != null) {
+        otherTablesRefusal = authorizeOtherTables(requestIdentity, request, pinotQuery);
+      }
     } catch (NotAuthorizedException e) {
       _serverMetrics.addMeteredGlobalValue(ServerMeter.NO_TABLE_ACCESS, 1);
       responseObserver.onError(Status.UNAUTHENTICATED.withDescription(e.getMessage()).asException());
       return;
     }
     if (queryAccess == null) {
-      Exception unsupportedOperationException = new UnsupportedOperationException(
-          String.format("No access to table %s while processing request %d: %s from broker: %s",
-              queryRequest.getTableNameWithType(), queryRequest.getRequestId(), queryRequest.getQueryContext(),
-              queryRequest.getBrokerId()));
-      String exceptionMsg = String.format("Table not found: %s", queryRequest.getTableNameWithType());
-      LOGGER.error(exceptionMsg, unsupportedOperationException);
+      refuseNoAccess(responseObserver, queryRequest, queryRequest.getTableNameWithType());
+      return;
+    }
+    if (otherTablesRefusal != null) {
+      LOGGER.error("Refusing request {} on table {}: {}", queryRequest.getRequestId(),
+          queryRequest.getTableNameWithType(), otherTablesRefusal.getDescription());
       _serverMetrics.addMeteredGlobalValue(ServerMeter.NO_TABLE_ACCESS, 1);
-      responseObserver.onError(
-          Status.NOT_FOUND.withDescription(exceptionMsg).withCause(unsupportedOperationException).asException());
+      responseObserver.onError(otherTablesRefusal.asException());
       return;
     }
     List<String> rowFilters = queryAccess.getRLSFilters().orElse(List.of());
