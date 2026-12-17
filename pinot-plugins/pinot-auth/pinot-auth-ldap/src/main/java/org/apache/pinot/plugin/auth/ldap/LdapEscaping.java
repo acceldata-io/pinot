@@ -91,6 +91,36 @@ final class LdapEscaping {
     return out.toString();
   }
 
+  /// Makes text from a client (or quoting it) safe for a log line: control characters (C0, DEL, C1, and the Unicode
+  /// line and paragraph separators) become a backslash, `u` and four hex digits (CR as `\` `u000d`), and `\` becomes
+  /// `\\`, so a user name cannot start a forged log or audit line (CR, LF) or hide text, and the escaped form reads
+  /// back unambiguously.
+  static String forLog(@Nullable String text) {
+    if (text == null) {
+      return "null";
+    }
+    StringBuilder out = null;
+    for (int i = 0; i < text.length(); i++) {
+      char c = text.charAt(i);
+      boolean control = c < 0x20 || (c >= 0x7f && c <= 0x9f) || c == 0x2028 || c == 0x2029;
+      if (!control && c != '\\') {
+        if (out != null) {
+          out.append(c);
+        }
+        continue;
+      }
+      if (out == null) {
+        out = new StringBuilder(text.length() + 16).append(text, 0, i);
+      }
+      if (c == '\\') {
+        out.append("\\\\");
+      } else {
+        out.append(String.format("\\u%04x", (int) c));
+      }
+    }
+    return out == null ? text : out.toString();
+  }
+
   /// Replaces `{0}` (and `{1}` when given) in a filter or DN template with already escaped values.
   static String format(String template, String arg0, @Nullable String arg1) {
     String result = template.replace("{0}", arg0);

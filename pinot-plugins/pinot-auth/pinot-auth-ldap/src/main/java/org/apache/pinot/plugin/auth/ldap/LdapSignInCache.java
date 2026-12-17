@@ -54,7 +54,8 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 ///   passwords for that user. The last password the directory accepted for the user (service accounts included) is
 ///   not refused by the throttle: it is answered from the cache within its time to live, and checked by the directory
 ///   after it. A wrong password never drops it; only the directory refusing that same password does. Pinot's own
-///   service account (`service.token.alias`) is checked locally and never reaches the caches or the throttle.
+///   service account (`service.token.alias`) is checked locally and never reaches the caches or the throttle. A
+///   throttled user is logged once per `failure.window.seconds`, not on every refused sign-in.
 /// Users are keyed by the lower-cased login name. Results of an unavailable directory are never cached. Thread-safe.
 final class LdapSignInCache {
   private final Clock _clock;
@@ -65,6 +66,8 @@ final class LdapSignInCache {
   private final long _windowMs;
   private final Map<String, Success> _successes;
   private final Map<String, Failures> _failures;
+  /// When a throttled sign-in of a user was last logged
+  private final Map<String, Long> _throttleLogged;
   /// Directory checks running per user, counted as attempts by the throttle
   private final Map<String, Integer> _running = new HashMap<>();
   private final SecureRandom _random = new SecureRandom();
@@ -128,6 +131,7 @@ final class LdapSignInCache {
     }
     _successes = lru(maxEntries);
     _failures = lru(maxEntries);
+    _throttleLogged = lru(maxEntries);
   }
 
   private static <V> Map<String, V> lru(int maxEntries) {
@@ -182,6 +186,19 @@ final class LdapSignInCache {
       }
     }
     return new Lookup(Verdict.ASK, null);
+  }
+
+  /// Whether a sign-in of the user refused by the throttle is to be logged: the first one, then at most one per
+  /// `failure.window.seconds`, so a client retrying in a loop cannot flood the log.
+  synchronized boolean logThrottled(String login) {
+    long now = _clock.millis();
+    String key = key(login);
+    Long last = _throttleLogged.get(key);
+    if (last != null && last > now - _windowMs) {
+      return false;
+    }
+    _throttleLogged.put(key, now);
+    return true;
   }
 
   /// The directory accepted the password (ends the check counted by [#begin]).
