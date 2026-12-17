@@ -79,6 +79,10 @@ The places you are most likely to change are marked in `CustomIdpTokenHandler`:
 Rules that keep a custom handler safe – the tests check them, keep them when you change the code:
 
 - Never accept a token on its unverified content: verify a signature, or have the provider confirm it, or both.
+- Without a local signature check, take the user, groups and scopes only from the provider's answers, never from the
+  token's claims: a provider that confirms a token by its session id would also confirm a copy with an edited `sub`
+  or `groups`. `CustomIdpTokenHandler` then requires `user.field` and refuses `user.claim`, `groups.claim` and
+  `scopes.claim` at start.
 - Any failure (exception, timeout, unexpected answer) must reject the request, never let it through. The router adds
   a guard (timeout, exception → 401), but do not rely on it alone.
 - Never put the token, the secret or a provider response body into an exception message or a log line.
@@ -191,6 +195,7 @@ at start. Moving from Basic authentication to `oauth2`:
 | Role does not start | `… is not available to token handlers; bundle it in the handler jar` | Handler uses a library Pinot does not expose | Add the library jar next to the handler jar |
 | Role does not start | `Unknown alias …` / `a configured secret is empty` | Secret not in the credential store on this host | Store the secret under the configured alias |
 | Role does not start | `set hmac.secret.alias, validation.url or both` | Handler would trust unverified tokens | Configure verification |
+| Role does not start | `without hmac.secret.alias the user must come from the identity provider's answer` / `… reads the token's claims, which are not verified` | Identity would be read from claims nobody verified | Set `user.field` (and `groups.field`) to the provider's answer, remove the `*.claim` settings, or add `hmac.secret.alias` |
 | All requests 401 | `Invalid token (<name>): bad signature` | Shared secret differs from the provider's (rotated?) | Update the secret on all hosts, restart |
 | All requests 401 | `Identity provider unavailable for <name>: validation call failed` | Provider unreachable, DNS, proxy, TLS trust | Check reachability from the Pinot host; add the provider CA to the JVM truststore |
 | Some requests 401 | `… rejected by the identity provider (… answered 401)` | Session revoked or expired at the provider | Expected; the client gets a new token |
