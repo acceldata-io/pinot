@@ -46,6 +46,15 @@ public interface PinotAuthorizer extends AutoCloseable {
     return Collections.emptyList();
   }
 
+  /// Records a request that Pinot refused itself after [#authorize] allowed it, for authorizers that keep their own
+  /// audit (e.g. a logical table query refused because row filters apply to a table behind it, which such a query
+  /// cannot apply). Only audits: the request is refused whatever this does. Must not throw. Does nothing by default.
+  ///
+  /// @param request the refused request, on the resource that caused the refusal
+  /// @param reason why Pinot refused it
+  default void auditDenied(PinotPrincipal principal, AccessRequest request, String reason) {
+  }
+
   @Override
   default void close() {
   }

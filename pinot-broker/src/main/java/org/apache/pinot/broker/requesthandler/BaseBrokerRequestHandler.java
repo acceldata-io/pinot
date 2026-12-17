@@ -229,6 +229,17 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler {
       @Nullable HttpHeaders httpHeaders, AccessControl accessControl)
       throws Exception;
 
+  /// Audits a query refused by the broker after its tables were authorized. Never throws: the query is refused
+  /// whatever happens here.
+  protected static void auditDenied(AccessControl accessControl, @Nullable RequesterIdentity requesterIdentity,
+      String table, String action, String reason) {
+    try {
+      accessControl.auditDenied(requesterIdentity, table, action, reason);
+    } catch (RuntimeException e) {
+      LOGGER.warn("Failed to audit the refusal of {} on {}: {}", action, table, reason, e);
+    }
+  }
+
   /**
    * Validates whether the requester has access to all the tables.
    */

@@ -25,6 +25,7 @@ import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
+import org.apache.pinot.plugin.auth.spi.AccessRequest;
 import org.apache.pinot.plugin.auth.spi.AuthenticationException;
 import org.apache.pinot.plugin.auth.spi.PinotPrincipal;
 import org.apache.pinot.spi.audit.AuditUserIdentity;
@@ -56,6 +57,60 @@ public class AuthAuditTest {
   private AccessEnforcer enforcer(boolean enforce) {
     return new AccessEnforcer(new TestAuth.Authenticator(), new TestAuth.Authorizer(), enforce, Set.of(), false,
         new AuthAuditLog(_events::add));
+  }
+
+  /// Records the requests the authorizer is asked to audit as refused by Pinot; throws for the user `auditboom`.
+  public static class AuditingAuthorizer extends TestAuth.Authorizer {
+    static final List<String> AUDITED = new CopyOnWriteArrayList<>();
+
+    @Override
+    public void auditDenied(PinotPrincipal principal, AccessRequest request, String reason) {
+      if (principal.getUser().equals("auditboom")) {
+        throw new IllegalStateException("audit failure");
+      }
+      AUDITED.add(principal.getUser() + " " + request + " " + request.getAccessType() + ": " + reason);
+    }
+  }
+
+  @Test
+  public void testRefusalByPinotIsAuditedAsDenied()
+      throws Exception {
+    AuditingAuthorizer.AUDITED.clear();
+    AccessEnforcer enforcer = new AccessEnforcer(new TestAuth.Authenticator(), new AuditingAuthorizer(), true,
+        Set.of(), false, new AuthAuditLog(_events::add));
+    PinotPrincipal alice = enforcer.authenticate("Bearer alice:analysts");
+    _events.clear();
+
+    enforcer.auditDenied(alice, "fin.orders_OFFLINE", AccessEnforcer.LOGICAL_TABLE_QUERY_ACTION, "row filters apply");
+
+    assertEquals(AuditingAuthorizer.AUDITED, List.of("alice LogicalTableQuery on fin.orders query: row filters apply"));
+    assertEquals(_events.size(), 1);
+    JsonNode event = JsonUtils.stringToJsonNode(_events.get(0));
+    assertEquals(event.get("event").asText(), "authorization");
+    assertEquals(event.get("outcome").asText(), "denied");
+    assertEquals(event.get("action").asText(), "LogicalTableQuery");
+    assertEquals(event.get("resource").asText(), "fin.orders");
+    assertEquals(event.get("reason").asText(), "row filters apply");
+
+    // An authorizer failure is logged, not thrown: the caller refuses the query either way
+    PinotPrincipal failing = enforcer.authenticate("Bearer auditboom");
+    _events.clear();
+    enforcer.auditDenied(failing, "orders", AccessEnforcer.LOGICAL_TABLE_QUERY_ACTION, "row filters apply");
+    assertEquals(_events.size(), 1, "still in Pinot's audit");
+    assertEquals(AuditingAuthorizer.AUDITED.size(), 1);
+  }
+
+  @Test
+  public void testRefusalByPinotWithAnAuthorizerWithoutOwnAudit()
+      throws Exception {
+    // Native mode: no authorizer audit (default no-op), only Pinot's security audit
+    AccessEnforcer enforcer = enforcer(true);
+    PinotPrincipal alice = enforcer.authenticate("Bearer alice");
+    _events.clear();
+    enforcer.auditDenied(alice, "orders", AccessEnforcer.LOOKUP_TABLE_QUERY_ACTION, "row filters apply");
+    assertEquals(_events.size(), 1);
+    assertEquals(JsonUtils.stringToJsonNode(_events.get(0)).get("mode").asText(), "native");
+    assertTrue(TestAuth.Authorizer.SEEN.isEmpty(), "nothing is decided");
   }
 
   @Test

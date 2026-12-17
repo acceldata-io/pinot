@@ -20,11 +20,13 @@ package org.apache.pinot.broker.broker;
 
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.Multimap;
+import java.util.AbstractMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.ws.rs.NotAuthorizedException;
+import javax.ws.rs.core.HttpHeaders;
 import org.apache.pinot.broker.api.AccessControl;
 import org.apache.pinot.broker.api.HttpRequesterIdentity;
 import org.apache.pinot.broker.grpc.GrpcRequesterIdentity;
@@ -32,6 +34,8 @@ import org.apache.pinot.common.request.BrokerRequest;
 import org.apache.pinot.common.request.QuerySource;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
+import org.apache.pinot.core.auth.authz.AccessEnforcer;
+import org.apache.pinot.core.auth.authz.RangerAuthorizerTest;
 import org.apache.pinot.core.auth.authz.TestAuth;
 import org.apache.pinot.plugin.auth.spi.AuthCredential;
 import org.apache.pinot.plugin.auth.spi.PinotPrincipal;
@@ -42,6 +46,8 @@ import org.apache.pinot.spi.utils.CommonConstants;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
@@ -151,6 +157,92 @@ public class PinotAuthAccessControlFactoryTest {
     request.setHttpHeaders(bad);
     expectThrows(NotAuthorizedException.class, () -> accessControl.authorize(request));
     TestAuth.Authorizer.ROW_FILTERS.clear();
+  }
+
+  /// A query the broker refuses after its tables were allowed (a logical table query with row filters on a table
+  /// behind it) is audited by the authorizer: through the Ranger plug-in in `ranger` mode, on the refused table.
+  @Test
+  public void testRefusalByTheBrokerIsAuditedInRanger() {
+    RangerAuthorizerTest.FakeRangerPlugin.reset();
+    AccessControl accessControl = rangerAccessControl(RangerAuthorizerTest.FakeRangerPluginWithAudit.class);
+    accessControl.auditDenied(http("Bearer alice:analysts"), "physB_OFFLINE", AccessEnforcer.LOGICAL_TABLE_QUERY_ACTION,
+        "row filters apply to table physB_OFFLINE");
+    assertEquals(RangerAuthorizerTest.FakeRangerPlugin._audits, List.of(List.of("alice", Set.of("analysts"), "TABLE",
+        "default", "physB", "query", "LogicalTableQuery", "row filters apply to table physB_OFFLINE")));
+
+    // A plug-in without auditDenied, a caller that cannot be identified: nothing audited in Ranger, nothing thrown
+    RangerAuthorizerTest.FakeRangerPlugin.reset();
+    rangerAccessControl(RangerAuthorizerTest.FakeRangerPlugin.class).auditDenied(http("Bearer alice"), "physB",
+        AccessEnforcer.LOGICAL_TABLE_QUERY_ACTION, "row filters apply");
+    accessControl.auditDenied(http("Bearer bad"), "physB", AccessEnforcer.LOGICAL_TABLE_QUERY_ACTION, "x");
+    assertTrue(RangerAuthorizerTest.FakeRangerPlugin._audits.isEmpty());
+
+    // Native mode: no authorizer audit, nothing decided
+    accessControl().auditDenied(http("Bearer alice"), "physB", AccessEnforcer.LOGICAL_TABLE_QUERY_ACTION, "x");
+    assertTrue(TestAuth.Authorizer.SEEN.isEmpty());
+  }
+
+  /// A Ranger plug-in that allows every request and has a row filter on `orders`.
+  public static class AllowingRangerPlugin extends RangerAuthorizerTest.FakeRangerPluginWithAudit {
+    @Override
+    public Map.Entry<Boolean, String> checkAccess(String user, Set<String> groups, String resourceType,
+        String database, String table, String accessType, String action) {
+      return new AbstractMap.SimpleImmutableEntry<>(true, "Ranger policy 1");
+    }
+  }
+
+  /// With row filters not applied by the broker, a query of a row-filtered table that the authorizer allowed is
+  /// refused, and the refusal is audited as a denial once per request, although each table of the query is checked
+  /// through the identity and through the headers.
+  @Test
+  public void testRowFilterRefusalIsAuditedOncePerRequest() {
+    RangerAuthorizerTest.FakeRangerPlugin.reset();
+    AccessControl accessControl = rangerAccessControl(AllowingRangerPlugin.class, false);
+    RequesterIdentity request = http("Bearer alice:analysts");
+    HttpHeaders headers = mock(HttpHeaders.class);
+    when(headers.getRequestHeader(AccessControlFactory.HEADER_AUTHORIZATION))
+        .thenReturn(List.of("Bearer alice:analysts"));
+
+    // The checks of one query (as BaseBrokerRequestHandler.hasTableAccess makes them), and a repeated one
+    assertEquals(accessControl.authorize(request, Set.of("orders_OFFLINE", "customers")).getFailedTables(),
+        Set.of("orders_OFFLINE"));
+    assertFalse(accessControl.hasAccess(headers, TargetType.TABLE, "orders_OFFLINE", Actions.Table.QUERY));
+    assertTrue(accessControl.hasAccess(headers, TargetType.TABLE, "customers", Actions.Table.QUERY));
+    assertFalse(accessControl.authorize(request, Set.of("orders")).hasAccess());
+    String reason = "row filters apply to table orders, which the broker does not apply ("
+        + CommonConstants.Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH + " is off)";
+    List<Object> audit = List.of("alice", Set.of("analysts"), "TABLE", "default", "orders", "query",
+        "RowFilteredTableQuery", reason);
+    assertEquals(RangerAuthorizerTest.FakeRangerPlugin._audits, List.of(audit));
+
+    // Another request is audited again, also on the single-table path
+    BrokerRequest brokerRequest = new BrokerRequest();
+    QuerySource querySource = new QuerySource();
+    querySource.setTableName("orders");
+    brokerRequest.setQuerySource(querySource);
+    assertFalse(accessControl.authorize(http("Bearer alice:analysts"), brokerRequest).hasAccess());
+    assertEquals(RangerAuthorizerTest.FakeRangerPlugin._audits, List.of(audit, audit));
+
+    // With the broker applying row filters nothing is refused, nothing audited
+    RangerAuthorizerTest.FakeRangerPlugin.reset();
+    assertTrue(rangerAccessControl(AllowingRangerPlugin.class, true).authorize(http("Bearer alice:analysts"),
+        Set.of("orders")).hasAccess());
+    assertTrue(RangerAuthorizerTest.FakeRangerPlugin._audits.isEmpty());
+  }
+
+  private static AccessControl rangerAccessControl(Class<?> pluginClass) {
+    return rangerAccessControl(pluginClass, true);
+  }
+
+  private static AccessControl rangerAccessControl(Class<?> pluginClass, boolean rowFiltersApplied) {
+    Map<String, Object> settings = TestAuth.settings();
+    settings.put("pinot.authz.mode", "ranger");
+    settings.put("pinot.authz.ranger.plugin.class", pluginClass.getName());
+    settings.put(CommonConstants.Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH,
+        String.valueOf(rowFiltersApplied));
+    PinotAuthAccessControlFactory factory = new PinotAuthAccessControlFactory();
+    factory.init(new PinotConfiguration(settings));
+    return factory.create();
   }
 
   @Test

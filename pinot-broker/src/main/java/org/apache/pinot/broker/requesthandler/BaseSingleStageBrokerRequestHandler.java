@@ -86,6 +86,7 @@ import org.apache.pinot.common.utils.request.QueryFingerprintUtils;
 import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
+import org.apache.pinot.core.auth.authz.AccessEnforcer;
 import org.apache.pinot.core.query.optimizer.QueryOptimizer;
 import org.apache.pinot.core.query.reduce.BaseGapfillProcessor;
 import org.apache.pinot.core.query.reduce.GapfillProcessorFactory;
@@ -487,6 +488,9 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
           List<String> rowFilters =
               accessControl.getRowColFilters(requesterIdentity, lookupTableName).getRLSFilters().orElse(null);
           if (rowFilters != null && !rowFilters.isEmpty()) {
+            auditDenied(accessControl, requesterIdentity, lookupTableName, AccessEnforcer.LOOKUP_TABLE_QUERY_ACTION,
+                "row filters apply to dimension table " + lookupTableName + ", which lookup() in a query of "
+                    + tableName + " cannot apply");
             throwAccessDeniedError(requestId, query, requestContext, tableName,
                 new TableAuthorizationResult(Set.of(lookupTableName)));
           }
@@ -515,6 +519,10 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
           List<String> rowFilters =
               accessControl.getRowColFilters(requesterIdentity, filteredTableName).getRLSFilters().orElse(null);
           if (rowFilters != null && !rowFilters.isEmpty()) {
+            // The access checks of the tables allowed the query: audit the refusal, or it would look allowed
+            auditDenied(accessControl, requesterIdentity, filteredTableName, AccessEnforcer.LOGICAL_TABLE_QUERY_ACTION,
+                "row filters apply to table " + filteredTableName + ", which a query of logical table " + tableName
+                    + " cannot apply");
             throwAccessDeniedError(requestId, query, requestContext, tableName, new BasicAuthorizationResultImpl(false,
                 "Row filters apply to table " + filteredTableName + ", and row filters cannot be applied to a query "
                     + "on logical table " + tableName + ". Query the physical tables directly instead."));

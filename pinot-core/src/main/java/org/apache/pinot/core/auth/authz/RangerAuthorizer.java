@@ -26,6 +26,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import javax.annotation.Nullable;
 import org.apache.pinot.plugin.auth.spi.AccessRequest;
 import org.apache.pinot.plugin.auth.spi.AuthorizationDecision;
 import org.apache.pinot.plugin.auth.spi.AuthorizationMode;
@@ -50,6 +51,9 @@ import org.slf4j.LoggerFactory;
 ///     String table, String accessType, String action)
 /// List<String> getRowFilters(String user, Set<String> groups, String database, String table)
 /// void close()
+/// // optional, used when present (plug-ins without it keep working):
+/// void auditDenied(String user, Set<String> groups, String resourceType, String database, String table,
+///     String accessType, String action, String reason)
 /// ```
 /// `resourceType` is the [org.apache.pinot.plugin.auth.spi.ResourceType] name (`CLUSTER`, `DATABASE`, `TABLE`);
 /// `accessType` is the Ranger access type Pinot assigns to the request's action (see [ActionPermissions]).
@@ -69,6 +73,8 @@ public class RangerAuthorizer implements PinotAuthorizer {
   private Method _checkAccess;
   private Method _getRowFilters;
   private Method _close;
+  /// `auditDenied` of the plug-in, null for a plug-in that predates it
+  private Method _auditDenied;
 
   @Override
   public AuthorizationMode getMode() {
@@ -94,6 +100,8 @@ public class RangerAuthorizer implements PinotAuthorizer {
           String.class, String.class, String.class);
       _getRowFilters = pluginClass.getMethod("getRowFilters", String.class, Set.class, String.class, String.class);
       _close = pluginClass.getMethod("close");
+      _auditDenied = optionalMethod(pluginClass, "auditDenied", String.class, Set.class, String.class, String.class,
+          String.class, String.class, String.class, String.class);
       _plugin = pluginClass.getDeclaredConstructor().newInstance();
     } catch (ReflectiveOperationException e) {
       throw new IllegalStateException("'" + className + "' is not a Ranger plug-in for Pinot (PinotAccessChecker): "
@@ -147,6 +155,34 @@ public class RangerAuthorizer implements PinotAuthorizer {
       }
     }
     return filters;
+  }
+
+  /// Audits, through the plug-in, a request Pinot refused after the plug-in allowed it, so that Ranger's audit shows
+  /// the refusal and not only the allowed access check. Nothing happens with a plug-in that predates `auditDenied`;
+  /// a plug-in error is logged, as the request is refused either way.
+  @Override
+  public void auditDenied(PinotPrincipal principal, AccessRequest request, String reason) {
+    if (_auditDenied == null) {
+      return;
+    }
+    try {
+      invoke(_auditDenied, principal.getUser(), principal.getGroups(), request.getResourceType().name(),
+          request.getDatabase(), request.getTable(), request.getAccessType(), request.getAction(), reason);
+    } catch (RuntimeException | LinkageError e) {
+      LOGGER.warn("Ranger plug-in failed to audit the refusal of {} for user {}: {}", request, principal.getUser(),
+          reason, e);
+    }
+  }
+
+  @Nullable
+  private static Method optionalMethod(Class<?> pluginClass, String name, Class<?>... parameterTypes) {
+    try {
+      return pluginClass.getMethod(name, parameterTypes);
+    } catch (NoSuchMethodException e) {
+      LOGGER.info("The Ranger plug-in for Pinot has no {} method: refusals decided by Pinot are not audited in Ranger",
+          name);
+      return null;
+    }
   }
 
   @Override

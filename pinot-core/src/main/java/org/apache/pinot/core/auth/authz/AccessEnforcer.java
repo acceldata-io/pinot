@@ -71,6 +71,18 @@ public final class AccessEnforcer implements AutoCloseable {
   /// the principal's row filters ([#getRowFilters]) like the broker does, so it is not refused to row-filtered
   /// principals.
   public static final String SERVER_QUERY_ACTION = "ServerQuery";
+  /// Action of the security audit event recording a logical table query that the broker refused because row filters
+  /// apply to one of its tables: the rewrite that applies them works on one table, not on a logical table.
+  public static final String LOGICAL_TABLE_QUERY_ACTION = "LogicalTableQuery";
+  /// Action of the security audit event recording a query that the broker refused because row filters apply to a
+  /// dimension table it reads through `lookup()`, which never filters that table's rows.
+  public static final String LOOKUP_TABLE_QUERY_ACTION = "LookupTableQuery";
+  /// Action of the security audit event recording a time-series query that the broker refused because row filters
+  /// apply to a table it reads, which the time-series engine cannot apply.
+  public static final String TIME_SERIES_QUERY_ACTION = "TimeSeriesQuery";
+  /// Action of the security audit event recording a query that the broker refused because row filters apply to a
+  /// table it reads while the broker does not apply row filters (`pinot.broker.enable.row.column.level.auth` off).
+  public static final String ROW_FILTERED_TABLE_QUERY_ACTION = "RowFilteredTableQuery";
   private static final Logger LOGGER = LoggerFactory.getLogger(AccessEnforcer.class);
 
   private final PinotAuthenticator _authenticator;
@@ -262,6 +274,32 @@ public final class AccessEnforcer implements AutoCloseable {
     }
     return AuthorizationDecision.deny("row filters apply to " + request.describeResource()
         + ", which " + request.getAction() + " would bypass; its data can only be read through the broker");
+  }
+
+  /// Records a query of a table that Pinot refused itself after the authorizer allowed it, e.g. a logical table query
+  /// refused because row filters apply to one of its tables: a `denied` security audit event, and the authorizer's
+  /// own audit ([PinotAuthorizer#auditDenied], used by the `ranger` mode). Only audits, never throws: the caller
+  /// refuses the query whatever happens here.
+  ///
+  /// @param tableName the table that caused the refusal, with or without database and type suffix
+  /// @param action what was refused, e.g. [#LOGICAL_TABLE_QUERY_ACTION]
+  public void auditDenied(PinotPrincipal principal, String tableName, String action, String reason) {
+    AccessRequest request;
+    try {
+      request = request(TargetType.TABLE, tableName, action, Permission.READ, "query");
+      _audit.authorization(principal, isServiceAccount(principal), request, _authorizer.getMode().getConfigValue(),
+          "denied", reason);
+    } catch (RuntimeException e) {
+      LOGGER.warn("Failed to audit the refusal of {} on {} for user '{}': {}", action, tableName, principal.getUser(),
+          reason, e);
+      return;
+    }
+    try {
+      _authorizer.auditDenied(principal, request, reason);
+    } catch (RuntimeException e) {
+      LOGGER.warn("Authorizer failed to audit the refusal of {} for user '{}': {}", request, principal.getUser(),
+          reason, e);
+    }
   }
 
   /// A service account by its credential (e.g. a Basic principal marked as such) or by `pinot.authz.service.accounts`.

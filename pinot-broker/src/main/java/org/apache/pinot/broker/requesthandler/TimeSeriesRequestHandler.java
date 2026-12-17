@@ -63,6 +63,7 @@ import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.HumanReadableDuration;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
+import org.apache.pinot.core.auth.authz.AccessEnforcer;
 import org.apache.pinot.core.routing.MultiClusterRoutingContext;
 import org.apache.pinot.query.service.dispatch.timeseries.TimeSeriesQueryDispatcher;
 import org.apache.pinot.spi.accounting.ThreadAccountant;
@@ -454,6 +455,9 @@ public class TimeSeriesRequestHandler extends BaseBrokerRequestHandler {
         List<String> rowFilters =
             accessControl.getRowColFilters(requesterIdentity, rawTableName).getRLSFilters().orElse(null);
         if (rowFilters != null && !rowFilters.isEmpty()) {
+          // The access checks of the tables allowed the query: audit the refusal, or it would look allowed
+          auditDenied(accessControl, requesterIdentity, rawTableName, AccessEnforcer.TIME_SERIES_QUERY_ACTION,
+              "row filters apply to table " + rawTableName + ", which time-series queries cannot apply");
           throw new WebApplicationException("Permission denied. Table " + rawTableName
               + " has row-level filters for this user, which time-series queries cannot apply",
               Response.Status.FORBIDDEN);

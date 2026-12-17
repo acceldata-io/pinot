@@ -25,11 +25,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import javax.annotation.Nullable;
 import javax.ws.rs.WebApplicationException;
@@ -467,9 +469,51 @@ public class BaseSingleStageBrokerRequestHandlerTest {
         QueryErrorCode.TOO_MANY_REQUESTS.getId());
   }
 
+  @Test
+  public void testLogicalTableRefusalIsAudited()
+      throws Exception {
+    // The tables were authorized, so the refusal is audited as a denial on the table whose row filters caused it
+    List<String> audited = new CopyOnWriteArrayList<>();
+    Assert.expectThrows(WebApplicationException.class,
+        () -> runLogicalTableQuery("physB_OFFLINE"::equals, audited::add));
+    Assert.assertEquals(audited, List.of("physB_OFFLINE LogicalTableQuery: row filters apply to table physB_OFFLINE, "
+        + "which a query of logical table " + LOGICAL_TABLE + " cannot apply"));
+
+    audited.clear();
+    runLogicalTableQuery(table -> false, audited::add);
+    Assert.assertEquals(audited, List.of(), "no refusal, nothing audited");
+
+    // An audit failure does not turn the refusal into an allow
+    WebApplicationException e = Assert.expectThrows(WebApplicationException.class,
+        () -> runLogicalTableQuery("physB_OFFLINE"::equals, audit -> {
+          throw new IllegalStateException("audit failed");
+        }));
+    Assert.assertEquals(e.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+  }
+
+  @Test
+  public void testLookupTableRefusalIsAudited()
+      throws Exception {
+    List<String> audited = new CopyOnWriteArrayList<>();
+    BaseSingleStageBrokerRequestHandler requestHandler =
+        newRowFilteredRequestHandler(mock(TableCache.class), mock(QueryQuotaManager.class), new AtomicReference<>(),
+            RLS_TABLE, "dimTable"::equals, audited::add);
+    WebApplicationException e = Assert.expectThrows(WebApplicationException.class, () -> requestHandler.handleRequest(
+        "SELECT lookup('dimTable', 'name', 'id', lotId) FROM " + RLS_TABLE + " LIMIT 10"));
+    Assert.assertEquals(e.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    Assert.assertEquals(audited, List.of("dimTable LookupTableQuery: row filters apply to dimension table dimTable, "
+        + "which lookup() in a query of " + RLS_TABLE + " cannot apply"));
+  }
+
   private static final String LOGICAL_TABLE = "logicalTable";
 
   private static BrokerResponse runLogicalTableQuery(Predicate<String> filteredTables)
+      throws Exception {
+    return runLogicalTableQuery(filteredTables, audit -> {
+    });
+  }
+
+  private static BrokerResponse runLogicalTableQuery(Predicate<String> filteredTables, Consumer<String> audit)
       throws Exception {
     TableCache tableCache = mock(TableCache.class);
     LogicalTableConfig logicalTableConfig = new LogicalTableConfig();
@@ -479,13 +523,14 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     when(tableCache.getLogicalTableConfig(LOGICAL_TABLE)).thenReturn(logicalTableConfig);
     BaseSingleStageBrokerRequestHandler requestHandler =
         newRowFilteredRequestHandler(tableCache, mock(QueryQuotaManager.class), new AtomicReference<>(),
-            LOGICAL_TABLE, filteredTables);
+            LOGICAL_TABLE, filteredTables, audit);
     return requestHandler.handleRequest("SELECT lotId FROM " + LOGICAL_TABLE + " LIMIT 10");
   }
 
   /// Access control that allows every table and returns {@link #RLS_ROW_FILTER} as the row filter of the tables
-  /// accepted by `filteredTables`
-  private static AccessControlFactory rowFilteredAccessControlFactory(Predicate<String> filteredTables) {
+  /// accepted by `filteredTables`; queries it is told were refused go to `audit` as `<table> <action>: <reason>`
+  private static AccessControlFactory rowFilteredAccessControlFactory(Predicate<String> filteredTables,
+      Consumer<String> audit) {
     AccessControl accessControl = new AccessControl() {
       @Override
       public AuthorizationResult authorize(RequesterIdentity requesterIdentity, BrokerRequest brokerRequest) {
@@ -502,6 +547,11 @@ public class BaseSingleStageBrokerRequestHandlerTest {
         return filteredTables.test(table) ? new TableRowColAccessResultImpl(List.of(RLS_ROW_FILTER))
             : TableRowColAccessResultImpl.unrestricted();
       }
+
+      @Override
+      public void auditDenied(RequesterIdentity requesterIdentity, String table, String action, String reason) {
+        audit.accept(table + " " + action + ": " + reason);
+      }
     };
     return new AccessControlFactory() {
       @Override
@@ -514,6 +564,14 @@ public class BaseSingleStageBrokerRequestHandlerTest {
   private static BaseSingleStageBrokerRequestHandler newRowFilteredRequestHandler(TableCache tableCache,
       QueryQuotaManager queryQuotaManager, AtomicReference<BrokerRequest> serverRequest, String queriedTable,
       Predicate<String> filteredTables) {
+    return newRowFilteredRequestHandler(tableCache, queryQuotaManager, serverRequest, queriedTable, filteredTables,
+        audit -> {
+        });
+  }
+
+  private static BaseSingleStageBrokerRequestHandler newRowFilteredRequestHandler(TableCache tableCache,
+      QueryQuotaManager queryQuotaManager, AtomicReference<BrokerRequest> serverRequest, String queriedTable,
+      Predicate<String> filteredTables, Consumer<String> audit) {
     TableConfig tableCfg = mock(TableConfig.class);
     when(tableCache.getActualTableName(anyString())).thenReturn(queriedTable);
     // No column name map: column names are taken as written, without a schema
@@ -539,7 +597,7 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     config.setProperty(Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH, true);
     BrokerQueryEventListenerFactory.init(config);
     return new BaseSingleStageBrokerRequestHandler(config, "testBrokerId", new BrokerRequestIdGenerator(),
-        routingManager, rowFilteredAccessControlFactory(filteredTables), queryQuotaManager, tableCache,
+        routingManager, rowFilteredAccessControlFactory(filteredTables, audit), queryQuotaManager, tableCache,
         ThreadAccountantUtils.getNoOpAccountant(), null) {
       @Override
       public void start() {
