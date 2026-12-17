@@ -119,8 +119,15 @@ public class ServerQueryRequest {
    */
   public ServerQueryRequest(Server.ServerRequest serverRequest, ServerMetrics serverMetrics)
       throws Exception {
-    long queryArrivalTimeMs = System.currentTimeMillis();
+    this(serverRequest, compileQuery(serverRequest), serverMetrics, System.currentTimeMillis());
+  }
 
+  /**
+   * Same as {@link #ServerQueryRequest(Server.ServerRequest, ServerMetrics)}, for the query of the grpc request as
+   * compiled by {@link #compileQuery(Server.ServerRequest)}, possibly modified since (e.g. restricted by row filters).
+   */
+  public ServerQueryRequest(Server.ServerRequest serverRequest, PinotQuery pinotQuery, ServerMetrics serverMetrics,
+      long queryArrivalTimeMs) {
     Map<String, String> metadata = serverRequest.getMetadataMap();
     _requestId = Long.parseLong(metadata.getOrDefault(Request.MetadataKeys.REQUEST_ID, "0"));
     _cid = metadata.getOrDefault(Request.MetadataKeys.CORRELATION_ID, Long.toString(_requestId));
@@ -132,18 +139,7 @@ public class ServerQueryRequest {
     // TODO: support optional segments for GrpcQueryServer
     _optionalSegments = null;
 
-    BrokerRequest brokerRequest;
-    String payloadType = metadata.getOrDefault(Request.MetadataKeys.PAYLOAD_TYPE, Request.PayloadType.SQL);
-    if (payloadType.equalsIgnoreCase(Request.PayloadType.SQL)) {
-      brokerRequest = CalciteSqlCompiler.compileToBrokerRequest(serverRequest.getSql());
-    } else if (payloadType.equalsIgnoreCase(Request.PayloadType.BROKER_REQUEST)) {
-      brokerRequest = new BrokerRequest();
-      new TDeserializer(new TCompactProtocol.Factory()).deserialize(brokerRequest,
-          serverRequest.getPayload().toByteArray());
-    } else {
-      throw new UnsupportedOperationException("Unsupported payloadType: " + payloadType);
-    }
-    _queryContext = getQueryContext(brokerRequest.getPinotQuery());
+    _queryContext = getQueryContext(pinotQuery);
     _tableType = TableNameBuilder.getTableTypeFromTableName(_queryContext.getTableName());
     _queryId = QueryIdUtils.getQueryId(_brokerId, _requestId, _tableType);
     _queryHash = QueryOptionsUtils.getQueryHash(_queryContext.getQueryOptions());
@@ -159,6 +155,26 @@ public class ServerQueryRequest {
     } else {
       _tableSegmentsContexts = null;
     }
+  }
+
+  /**
+   * The query of a grpc request: the SQL or the serialized broker request it carries.
+   */
+  public static PinotQuery compileQuery(Server.ServerRequest serverRequest)
+      throws Exception {
+    BrokerRequest brokerRequest;
+    String payloadType =
+        serverRequest.getMetadataMap().getOrDefault(Request.MetadataKeys.PAYLOAD_TYPE, Request.PayloadType.SQL);
+    if (payloadType.equalsIgnoreCase(Request.PayloadType.SQL)) {
+      brokerRequest = CalciteSqlCompiler.compileToBrokerRequest(serverRequest.getSql());
+    } else if (payloadType.equalsIgnoreCase(Request.PayloadType.BROKER_REQUEST)) {
+      brokerRequest = new BrokerRequest();
+      new TDeserializer(new TCompactProtocol.Factory()).deserialize(brokerRequest,
+          serverRequest.getPayload().toByteArray());
+    } else {
+      throw new UnsupportedOperationException("Unsupported payloadType: " + payloadType);
+    }
+    return brokerRequest.getPinotQuery();
   }
 
   /**

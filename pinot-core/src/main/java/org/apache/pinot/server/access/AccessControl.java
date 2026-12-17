@@ -19,10 +19,13 @@
 package org.apache.pinot.server.access;
 
 import io.netty.channel.ChannelHandlerContext;
+import javax.annotation.Nullable;
 import org.apache.pinot.spi.annotations.InterfaceAudience;
 import org.apache.pinot.spi.annotations.InterfaceStability;
 import org.apache.pinot.spi.auth.AuthorizationResult;
 import org.apache.pinot.spi.auth.BasicAuthorizationResultImpl;
+import org.apache.pinot.spi.auth.TableRowColAccessResult;
+import org.apache.pinot.spi.auth.TableRowColAccessResultImpl;
 import org.apache.pinot.spi.auth.server.RequesterIdentity;
 
 
@@ -59,4 +62,22 @@ public interface AccessControl {
   /// @param tableName Name of the table to be accessed
   /// @return Whether the client has data access to the table
   boolean hasDataAccess(RequesterIdentity requesterIdentity, String tableName);
+
+  /// Authorizes a query of the given table sent straight to this server over gRPC (e.g. by the Spark connector), and
+  /// returns the row filters the server must restrict it to. Every returned filter is required; the server refuses
+  /// the query if one cannot be applied.
+  ///
+  /// Implementations must throw {@link javax.ws.rs.NotAuthorizedException} when the request does not contain an
+  /// acceptable authenticated identity.
+  ///
+  /// The default implementation allows the query when {@link #hasDataAccess} does, without row filters: an access
+  /// control that does not implement this method decides queries like any other data access.
+  ///
+  /// @param requesterIdentity Request identity
+  /// @param tableName Name of the table to be queried
+  /// @return the row filters of the query (none: all rows), or {@code null} if the query is not allowed
+  @Nullable
+  default TableRowColAccessResult authorizeQuery(RequesterIdentity requesterIdentity, String tableName) {
+    return hasDataAccess(requesterIdentity, tableName) ? TableRowColAccessResultImpl.unrestricted() : null;
+  }
 }

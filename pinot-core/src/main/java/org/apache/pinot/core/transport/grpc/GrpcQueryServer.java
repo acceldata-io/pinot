@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.core.transport.grpc;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.grpc.Attributes;
 import io.grpc.Grpc;
 import io.grpc.Server;
@@ -35,6 +36,7 @@ import io.grpc.netty.shaded.io.netty.handler.ssl.SslProvider;
 import io.grpc.netty.shaded.io.netty.util.internal.PlatformDependent;
 import io.grpc.stub.StreamObserver;
 import java.io.IOException;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -42,6 +44,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import javax.ws.rs.NotAuthorizedException;
 import nl.altindag.ssl.SSLFactory;
+import org.apache.commons.collections4.MapUtils;
 import org.apache.pinot.common.config.GrpcConfig;
 import org.apache.pinot.common.config.TlsConfig;
 import org.apache.pinot.common.datatable.DataTable;
@@ -52,6 +55,8 @@ import org.apache.pinot.common.metrics.ServerTimer;
 import org.apache.pinot.common.proto.PinotQueryServerGrpc;
 import org.apache.pinot.common.proto.Server.ServerRequest;
 import org.apache.pinot.common.proto.Server.ServerResponse;
+import org.apache.pinot.common.request.DataSource;
+import org.apache.pinot.common.request.PinotQuery;
 import org.apache.pinot.common.utils.tls.PinotInsecureMode;
 import org.apache.pinot.common.utils.tls.RenewableTlsUtils;
 import org.apache.pinot.common.utils.tls.TlsUtils;
@@ -64,8 +69,13 @@ import org.apache.pinot.core.query.scheduler.resources.ResourceManager;
 import org.apache.pinot.server.access.AccessControl;
 import org.apache.pinot.server.access.GrpcRequesterIdentity;
 import org.apache.pinot.spi.accounting.ThreadAccountant;
+import org.apache.pinot.spi.auth.TableRowColAccessResult;
 import org.apache.pinot.spi.query.QueryExecutionContext;
 import org.apache.pinot.spi.query.QueryThreadContext;
+import org.apache.pinot.spi.utils.builder.TableNameBuilder;
+import org.apache.pinot.sql.parsers.CalciteSqlParser;
+import org.apache.pinot.sql.parsers.rewriter.RlsFiltersRewriter;
+import org.apache.pinot.sql.parsers.rewriter.RlsUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -221,6 +231,32 @@ public class GrpcQueryServer extends PinotQueryServerGrpc.PinotQueryServerImplBa
     }
   }
 
+  /// Restricts the query of a gRPC request to the requester's row filters on the queried table: their conjunction is
+  /// ANDed into the query's filter, as the broker does for its queries.
+  ///
+  /// @throws RlsUtils.InvalidRowFilterException if a row filter does not parse
+  /// @throws IllegalStateException if the query is not one the filters can be applied to: it reads a subquery,
+  ///     segments of other tables, or carries expression override hints (which could rewrite the expressions of the
+  ///     row filters at execution)
+  @VisibleForTesting
+  static void applyRowFilters(ServerRequest request, PinotQuery pinotQuery, List<String> rowFilters) {
+    DataSource dataSource = pinotQuery.getDataSource();
+    if (dataSource == null || dataSource.getTableName() == null || dataSource.getSubquery() != null) {
+      throw new IllegalStateException("The query does not read a table directly");
+    }
+    if (request.getTableSegmentsInfoCount() > 0) {
+      throw new IllegalStateException("The query reads segments of several tables");
+    }
+    if (MapUtils.isNotEmpty(pinotQuery.getExpressionOverrideHints())) {
+      throw new IllegalStateException("The query carries expression override hints");
+    }
+    String rawTableName = TableNameBuilder.extractRawTableName(dataSource.getTableName());
+    String combinedFilters = RlsUtils.combineRowFilters(rawTableName, rowFilters);
+    // Replaces a value the client may have set for the same key
+    pinotQuery.putToQueryOptions(RlsUtils.buildRlsFilterKey(rawTableName), combinedFilters);
+    CalciteSqlParser.queryRewrite(pinotQuery, RlsFiltersRewriter.class);
+  }
+
   @Override
   public void submit(ServerRequest request, StreamObserver<ServerResponse> responseObserver) {
     long startTime = System.nanoTime();
@@ -241,9 +277,12 @@ public class GrpcQueryServer extends PinotQueryServerGrpc.PinotQueryServerImplBa
     }
 
     // Deserialize the request
+    long queryArrivalTimeMs = System.currentTimeMillis();
+    PinotQuery pinotQuery;
     ServerQueryRequest queryRequest;
     try {
-      queryRequest = new ServerQueryRequest(request, _serverMetrics);
+      pinotQuery = ServerQueryRequest.compileQuery(request);
+      queryRequest = new ServerQueryRequest(request, pinotQuery, _serverMetrics, queryArrivalTimeMs);
     } catch (Exception e) {
       LOGGER.error("Caught exception while deserializing the request: {}", request, e);
       _serverMetrics.addMeteredGlobalValue(ServerMeter.REQUEST_DESERIALIZATION_EXCEPTIONS, 1);
@@ -253,15 +292,15 @@ public class GrpcQueryServer extends PinotQueryServerGrpc.PinotQueryServerImplBa
 
     // Table level access control
     GrpcRequesterIdentity requestIdentity = new GrpcRequesterIdentity(request.getMetadataMap());
-    boolean hasDataAccess;
+    TableRowColAccessResult queryAccess;
     try {
-      hasDataAccess = _accessControl.hasDataAccess(requestIdentity, queryRequest.getTableNameWithType());
+      queryAccess = _accessControl.authorizeQuery(requestIdentity, queryRequest.getTableNameWithType());
     } catch (NotAuthorizedException e) {
       _serverMetrics.addMeteredGlobalValue(ServerMeter.NO_TABLE_ACCESS, 1);
       responseObserver.onError(Status.UNAUTHENTICATED.withDescription(e.getMessage()).asException());
       return;
     }
-    if (!hasDataAccess) {
+    if (queryAccess == null) {
       Exception unsupportedOperationException = new UnsupportedOperationException(
           String.format("No access to table %s while processing request %d: %s from broker: %s",
               queryRequest.getTableNameWithType(), queryRequest.getRequestId(), queryRequest.getQueryContext(),
@@ -272,6 +311,27 @@ public class GrpcQueryServer extends PinotQueryServerGrpc.PinotQueryServerImplBa
       responseObserver.onError(
           Status.NOT_FOUND.withDescription(exceptionMsg).withCause(unsupportedOperationException).asException());
       return;
+    }
+    List<String> rowFilters = queryAccess.getRLSFilters().orElse(List.of());
+    if (!rowFilters.isEmpty()) {
+      // Fails closed: a row filter that cannot be applied refuses the query instead of running it unfiltered
+      try {
+        applyRowFilters(request, pinotQuery, rowFilters);
+        queryRequest = new ServerQueryRequest(request, pinotQuery, _serverMetrics, queryArrivalTimeMs);
+      } catch (Exception e) {
+        String tableName = queryRequest.getTableNameWithType();
+        if (e instanceof RlsUtils.InvalidRowFilterException) {
+          LOGGER.error("Request {}: row filter '{}' of table {} does not parse; refusing the query",
+              queryRequest.getRequestId(), ((RlsUtils.InvalidRowFilterException) e).getRowFilter(), tableName, e);
+        } else {
+          LOGGER.error("Request {}: the row filters of table {} could not be applied; refusing the query",
+              queryRequest.getRequestId(), tableName, e);
+        }
+        _serverMetrics.addMeteredGlobalValue(ServerMeter.NO_TABLE_ACCESS, 1);
+        responseObserver.onError(Status.PERMISSION_DENIED.withDescription(
+            "Row filters apply to table " + tableName + " and could not be applied to the query").asException());
+        return;
+      }
     }
 
     // Process the query
