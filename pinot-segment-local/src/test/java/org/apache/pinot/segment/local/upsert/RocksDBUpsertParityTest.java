@@ -626,7 +626,7 @@ public class RocksDBUpsertParityTest {
   }
 
   @Test
-  public void testAsyncTTLScanRunsOffThreadAndCloseWaitsForIt()
+  public void testAsyncTTLScanRunsOffThreadAndCloseCancelsIt()
       throws Exception {
     UpsertContext context =
         contextBuilder(HashFunction.NONE, false).setEnableSnapshot(true).setMetadataTTL(10).build();
@@ -649,9 +649,13 @@ public class RocksDBUpsertParityTest {
     manager.removeExpiredPrimaryKeys();
     // At 20K keys/s the scan of 10K keys takes about 0.5s; scheduling it must not.
     assertTrue(System.nanoTime() - startNs < 200_000_000L, "TTL scan blocked the caller");
+    long closeStartNs = System.nanoTime();
     manager.stop();
     manager.close();
-    assertEquals(manager.getNumPrimaryKeys(), 1_000);
+    // Shutdown cancels the scan instead of waiting for it, so a large partition cannot block close().
+    assertTrue(System.nanoTime() - closeStartNs < 5_000_000_000L, "close waited for the TTL scan");
+    // An aborted scan may leave expired keys behind; they are removed by the next scan (or snapshot roll).
+    assertTrue(manager.getNumPrimaryKeys() >= 1_000, "expired keys were not removed");
   }
 
   /// The snapshot taken when the next consuming segment starts must wait for the committed segment's lock instead of

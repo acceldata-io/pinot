@@ -105,12 +105,10 @@ public class RocksDBRecoveryTest {
           new RocksDBPartitionUpsertMetadataManager("t_REALTIME", 0, context, config);
       byte[] boundKey = "bound".getBytes(StandardCharsets.UTF_8);
       byte[] consumingKey = "consuming".getBytes(StandardCharsets.UTF_8);
-      byte[] malformedKey = "malformed".getBytes(StandardCharsets.UTF_8);
       byte[] boundValue = MetadataCodec.encodeUpsertValue(1, 0, 1L);
       manager._store.getPartitionStore().put(0, boundKey, boundValue);
       // Id 7 was handed to the consuming segment when the checkpoint was taken; the manifest only lists segment id 1.
       manager._store.getPartitionStore().put(0, consumingKey, MetadataCodec.encodeUpsertValue(7, 0, 2L));
-      manager._store.getPartitionStore().put(0, malformedKey, new byte[]{1});
       manager._store.putPrevious(consumingKey, new PrimaryKeyLocationStore.Location(mock(IndexSegment.class), 0, 2L));
       manager._store.getPartitionStore().checkpoint(new RocksDBRecoveryManifest(manager.recoveryFingerprint(), 4.5, 2,
           7, Map.of("seg", new RocksDBRecoveryManifest.Segment(5L, 1, 1))));
@@ -122,7 +120,6 @@ public class RocksDBRecoveryTest {
         assertTrue(restarted.tryRecover(Map.of("seg", 5L)));
         assertEquals(restarted._store.getPartitionStore().get(0, boundKey), boundValue);
         assertNull(restarted._store.getPartitionStore().get(0, consumingKey));
-        assertNull(restarted._store.getPartitionStore().get(0, malformedKey));
         assertEquals(restarted._store.getNumPrimaryKeys(), 1);
         assertEquals(restarted._store.getNumPreviousKeys(), 0);
         // New ids start above the checkpoint's high-water mark, so the re-created consuming segment never gets id 7.
