@@ -49,6 +49,9 @@ public final class SegmentRegistry {
   private final Map<Integer, IndexSegment> _idToSegment = new ConcurrentHashMap<>();
   private final Set<Integer> _retiredIds = ConcurrentHashMap.newKeySet();
   private final Map<Integer, AtomicLong> _refCounts = new ConcurrentHashMap<>();
+  /// References from the PRIMARY column family only. The recovery manifest stores this count and {@link #bind}
+  /// restores it, because PREVIOUS entries are cleared during recovery and their references must not be restored.
+  private final Map<Integer, AtomicLong> _primaryRefCounts = new ConcurrentHashMap<>();
   @GuardedBy("this")
   private final IdentityHashMap<IndexSegment, Integer> _segmentToId = new IdentityHashMap<>();
   @GuardedBy("this")
@@ -117,7 +120,10 @@ public final class SegmentRegistry {
     _segmentToId.put(segment, id);
     _idToSegment.put(id, segment);
     if (refCount > 0) {
+      // The manifest stores PRIMARY references only, and PREVIOUS entries are cleared during recovery, so the
+      // restored count is the primary count.
       _refCounts.put(id, new AtomicLong(refCount));
+      _primaryRefCounts.put(id, new AtomicLong(refCount));
     }
     if (id >= _nextId) {
       _nextId = id + 1;
@@ -142,13 +148,35 @@ public final class SegmentRegistry {
     return _idToSegment.get(id);
   }
 
-  /// Records that a stored entry now references {@code id}.
+  /// Records that a PRIMARY stored entry now references {@code id}.
   public void addRef(int id) {
+    _refCounts.computeIfAbsent(id, k -> new AtomicLong()).incrementAndGet();
+    _primaryRefCounts.computeIfAbsent(id, k -> new AtomicLong()).incrementAndGet();
+  }
+
+  /// Records that a PREVIOUS stored entry now references {@code id}. Only the total is updated, because the PREVIOUS
+  /// column family is dropped during recovery.
+  public void addPreviousRef(int id) {
     _refCounts.computeIfAbsent(id, k -> new AtomicLong()).incrementAndGet();
   }
 
-  /// Records that a stored entry no longer references {@code id}; releases the id if it is retired and unreferenced.
+  /// Records that a PRIMARY stored entry no longer references {@code id}; releases the id if it is retired and
+  /// unreferenced.
   public void removeRef(int id) {
+    AtomicLong primaryRefCount = _primaryRefCounts.get(id);
+    if (primaryRefCount != null) {
+      primaryRefCount.decrementAndGet();
+    }
+    decrementTotalAndMaybeRelease(id);
+  }
+
+  /// Records that a PREVIOUS stored entry no longer references {@code id}; releases the id if it is retired and
+  /// unreferenced.
+  public void removePreviousRef(int id) {
+    decrementTotalAndMaybeRelease(id);
+  }
+
+  private void decrementTotalAndMaybeRelease(int id) {
     AtomicLong refCount = _refCounts.get(id);
     if (refCount != null && refCount.decrementAndGet() <= 0 && _retiredIds.contains(id)) {
       releaseIfUnreferenced(id);
@@ -161,6 +189,7 @@ public final class SegmentRegistry {
       _retiredIds.remove(id);
       _idToSegment.remove(id);
       _refCounts.remove(id);
+      _primaryRefCounts.remove(id);
     }
   }
 
@@ -195,6 +224,7 @@ public final class SegmentRegistry {
         _retiredIds.remove(id);
         _idToSegment.remove(id);
         _refCounts.remove(id);
+        _primaryRefCounts.remove(id);
         released++;
       }
     }
@@ -220,11 +250,19 @@ public final class SegmentRegistry {
     return refCount != null ? refCount.get() : 0;
   }
 
+  /// References from the PRIMARY column family only. The recovery manifest stores this count, because PREVIOUS
+  /// entries are dropped on recovery and would otherwise keep a retired segment pinned.
+  public long getPrimaryRefCount(int id) {
+    AtomicLong refCount = _primaryRefCounts.get(id);
+    return refCount != null ? refCount.get() : 0;
+  }
+
   public synchronized void clear() {
     _segmentToId.clear();
     _idToSegment.clear();
     _retiredIds.clear();
     _refCounts.clear();
+    _primaryRefCounts.clear();
     _lastLookup = null;
   }
 }

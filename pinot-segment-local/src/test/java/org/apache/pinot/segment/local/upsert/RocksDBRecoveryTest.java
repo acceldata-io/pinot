@@ -136,6 +136,52 @@ public class RocksDBRecoveryTest {
     }
   }
 
+  /**
+   * Regression test for the pinned-retired-segment bug: the manifest must record PRIMARY references only. A PREVIOUS
+   * entry is cleared on recovery, so a count that included it would keep the segment pinned after retirement, forever
+   * when metadataTTL is off.
+   */
+  @Test
+  public void testRecoveredRefCountExcludesPreviousEntries()
+      throws Exception {
+    File tempDir = Files.createTempDirectory("rocksdb-recovery-refcount").toFile();
+    try {
+      UpsertContext context = context(tempDir);
+      RocksDBMetadataStoreConfig config = RocksDBMetadataStoreConfig.from(null,
+          Map.of("rocksdb.dataDir", new File(tempDir, "data").getAbsolutePath()));
+      RocksDBPartitionUpsertMetadataManager manager =
+          new RocksDBPartitionUpsertMetadataManager("t_REALTIME", 0, context, config);
+      byte[] key = "k".getBytes(StandardCharsets.UTF_8);
+      IndexSegment segment = mock(IndexSegment.class);
+      manager._store.put(key, new PrimaryKeyLocationStore.Location(segment, 0, 1L));
+      int id = manager._store.getSegmentRegistry().getId(segment);
+      manager._store.putPrevious(key, new PrimaryKeyLocationStore.Location(segment, 1, 2L));
+      long primaryRefs = manager._store.getSegmentRegistry().getPrimaryRefCount(id);
+      assertEquals(primaryRefs, 1);
+      manager._store.getPartitionStore().checkpoint(new RocksDBRecoveryManifest(manager.recoveryFingerprint(), 4.5, 1,
+          id + 1, Map.of("seg", new RocksDBRecoveryManifest.Segment(5L, id, primaryRefs))));
+      close(manager);
+
+      RocksDBPartitionUpsertMetadataManager restarted =
+          new RocksDBPartitionUpsertMetadataManager("t_REALTIME", 0, context, config);
+      try {
+        assertTrue(restarted.tryRecover(Map.of("seg", 5L)));
+        IndexSegment recoveredSegment = mock(IndexSegment.class);
+        restarted._store.getSegmentRegistry().bind(recoveredSegment, id, primaryRefs);
+        assertEquals(restarted._store.getSegmentRegistry().getRefCount(id), 1);
+        // Deleting the only primary key releases the retired segment without waiting for a TTL scan.
+        restarted._store.compute(key, (k, current) -> null);
+        restarted._store.getSegmentRegistry().retire(recoveredSegment);
+        assertNull(restarted._store.getSegmentRegistry().getSegment(id));
+        assertEquals(restarted._store.getSegmentRegistry().getNumRetired(), 0);
+      } finally {
+        close(restarted);
+      }
+    } finally {
+      FileUtils.deleteDirectory(tempDir);
+    }
+  }
+
   private static UpsertContext context(File tempDir) {
     TableDataManager tableDataManager = mock(TableDataManager.class);
     when(tableDataManager.getTableDataDir()).thenReturn(new File(tempDir, "table"));

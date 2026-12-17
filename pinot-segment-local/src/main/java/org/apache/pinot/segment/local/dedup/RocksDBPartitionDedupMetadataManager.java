@@ -369,7 +369,7 @@ public class RocksDBPartitionDedupMetadataManager extends BasePartitionDedupMeta
     for (Map.Entry<String, Long> entry : crcs.entrySet()) {
       IndexSegment segment = sealed.get(entry.getKey());
       int id = segment == null ? -1 : _store.getSegmentRegistry().getId(segment);
-      long refCount = id >= 0 ? _store.getSegmentRegistry().getRefCount(id) : 0;
+      long refCount = id >= 0 ? _store.getSegmentRegistry().getPrimaryRefCount(id) : 0;
       segments.put(entry.getKey(), new RocksDBRecoveryManifest.Segment(entry.getValue(), id, refCount));
     }
     _store.getPartitionStore().checkpoint(new RocksDBRecoveryManifest(recoveryFingerprint(), _largestSeenTime.get(),
