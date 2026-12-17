@@ -53,6 +53,7 @@ import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.Authorize;
 import org.apache.pinot.core.auth.ManualAuthorization;
 import org.apache.pinot.core.auth.TargetType;
+import org.apache.pinot.spi.auth.AuthorizationResult;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.env.PinotConfiguration;
@@ -165,15 +166,21 @@ public class ResponseStoreResource {
   @DELETE
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/{requestId}")
-  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.DELETE_RESPONSE_STORE)
-  @ApiOperation(value = "Delete the response store of a query", notes = "Delete the response store of a query")
+  @ManualAuthorization
+  @ApiOperation(value = "Delete the response store of a query",
+      notes = "Delete the response store of a query. Allowed to the user that ran the query, and to users allowed to "
+          + "delete any response store")
   public String deleteResponse(
       @ApiParam(value = "Request ID of the query", required = true) @PathParam("requestId") String requestId,
+      @Context org.glassfish.grizzly.http.server.Request requestContext,
       @Context HttpHeaders headers) {
     try {
+      checkDeleteAuthorized(requestId, requestContext, headers);
       if (_responseStore.deleteResponse(requestId)) {
         return "Query Results for " + requestId + " deleted.";
       }
+    } catch (WebApplicationException wae) {
+      throw wae;
     } catch (Exception e) {
       throw new WebApplicationException(e,
           Response.status(Response.Status.INTERNAL_SERVER_ERROR).entity(e.getMessage()).build());
@@ -183,6 +190,33 @@ public class ResponseStoreResource {
     throw new WebApplicationException(
         Response.status(Response.Status.NOT_FOUND).entity(String.format("Query results for %s not found.", requestId))
             .build());
+  }
+
+  /// A stored response may be deleted by a user allowed to delete any stored response (the cluster action
+  /// [Actions.Cluster#DELETE_RESPONSE_STORE], as before), or by the user that ran the query. Results stored without an
+  /// owner can be deleted only with the cluster action.
+  private void checkDeleteAuthorized(String requestId, Request requestContext, HttpHeaders headers)
+      throws Exception {
+    AccessControl accessControl = _accessControlFactory.create();
+    RequesterIdentity requesterIdentity = PinotClientRequest.makeHttpIdentity(requestContext);
+    // Authentication, as done by the authentication filter for endpoints without manual authorization
+    AuthorizationResult authorizationResult = accessControl.authorize(requesterIdentity);
+    if (!authorizationResult.hasAccess()) {
+      throw new WebApplicationException(
+          Response.status(Response.Status.FORBIDDEN).entity(authorizationResult.getFailureMessage()).build());
+    }
+    if (accessControl.hasAccess(headers, TargetType.CLUSTER, null, Actions.Cluster.DELETE_RESPONSE_STORE)) {
+      return;
+    }
+    if (!_responseStore.exists(requestId)) {
+      throw new WebApplicationException(Response.status(Response.Status.NOT_FOUND)
+          .entity(String.format("Query results for %s not found.", requestId)).build());
+    }
+    String owner = _responseStore.readResponse(requestId).getRequesterPrincipal();
+    if (owner == null || !owner.equals(accessControl.getPrincipalName(requesterIdentity))) {
+      throw new WebApplicationException(Response.status(Response.Status.FORBIDDEN)
+          .entity("Access denied to " + Actions.Cluster.DELETE_RESPONSE_STORE + " in the cluster").build());
+    }
   }
 
   private void checkRequestExistsAndAuthorized(String requestId, Request requestContext)
