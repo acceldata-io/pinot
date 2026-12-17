@@ -19,12 +19,15 @@
 package org.apache.pinot.broker.api.resources;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.Collection;
 import java.util.List;
 import java.util.Set;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.container.AsyncResponse;
+import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.Response;
+import javax.ws.rs.core.UriInfo;
 import org.apache.pinot.broker.api.AccessControl;
 import org.apache.pinot.broker.api.HttpRequesterIdentity;
 import org.apache.pinot.broker.broker.AccessControlFactory;
@@ -32,6 +35,10 @@ import org.apache.pinot.common.cursors.AbstractResponseStore;
 import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.response.CursorResponse;
 import org.apache.pinot.common.response.broker.CursorResponseNative;
+import org.apache.pinot.core.auth.Actions;
+import org.apache.pinot.core.auth.FineGrainedAuthUtils;
+import org.apache.pinot.core.auth.ManualAuthorization;
+import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.env.PinotConfiguration;
@@ -44,6 +51,7 @@ import org.testng.annotations.Test;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -67,6 +75,13 @@ public class ResponseStoreResourceTest {
     @Override
     public TableAuthorizationResult authorize(RequesterIdentity requesterIdentity, Set<String> tables) {
       return TableAuthorizationResult.success();
+    }
+
+    /// Only "admin" may delete any stored response.
+    @Override
+    public boolean hasAccess(HttpHeaders httpHeaders, TargetType targetType, String targetId, String action) {
+      return targetType == TargetType.CLUSTER && Actions.Cluster.DELETE_RESPONSE_STORE.equals(action)
+          && "Bearer admin".equals(httpHeaders.getHeaderString("authorization"));
     }
 
     @Override
@@ -121,6 +136,68 @@ public class ResponseStoreResourceTest {
     when(request.getHeaders("authorization")).thenReturn(List.of("Bearer " + user));
     when(request.getRequestURL()).thenReturn(new StringBuilder("http://localhost:8099/responseStore"));
     return request;
+  }
+
+  private static HttpHeaders headers(String user) {
+    HttpHeaders headers = mock(HttpHeaders.class);
+    when(headers.getHeaderString("authorization")).thenReturn("Bearer " + user);
+    return headers;
+  }
+
+  /// Deletes as the broker does: the authentication filter authorizes the endpoint first, unless it authorizes itself.
+  private String delete(String requestId, String user)
+      throws Exception {
+    Method endpoint = ResponseStoreResource.class.getMethod("deleteResponse", String.class, Request.class,
+        HttpHeaders.class);
+    if (!endpoint.isAnnotationPresent(ManualAuthorization.class)) {
+      FineGrainedAuthUtils.validateFineGrainedAuth(endpoint, mock(UriInfo.class), headers(user),
+          _resource._accessControlFactory.create());
+    }
+    return _resource.deleteResponse(requestId, request(user), headers(user));
+  }
+
+  private void assertDeleteRefused(String requestId, String user, Response.Status status)
+      throws Exception {
+    WebApplicationException e = expectThrows(WebApplicationException.class, () -> delete(requestId, user));
+    assertEquals(e.getResponse().getStatus(), status.getStatusCode());
+    verify(_responseStore, never()).deleteResponse(anyString());
+  }
+
+  @Test
+  public void testOwnerDeletesStoredResults()
+      throws Exception {
+    when(_responseStore.deleteResponse(OWNED)).thenReturn(true);
+    assertEquals(delete(OWNED, "alice"),
+        "Query Results for " + OWNED + " deleted.");
+    verify(_responseStore).deleteResponse(OWNED);
+  }
+
+  @Test
+  public void testOtherUserCannotDelete()
+      throws Exception {
+    assertDeleteRefused(OWNED, "bob", Response.Status.FORBIDDEN);
+  }
+
+  @Test
+  public void testResultsWithoutOwnerAreDeletedByAdminOnly()
+      throws Exception {
+    assertDeleteRefused(UNOWNED, "bob", Response.Status.FORBIDDEN);
+    assertDeleteRefused("missing", "bob", Response.Status.NOT_FOUND);
+  }
+
+  @Test
+  public void testAdminDeletesAnyStoredResults()
+      throws Exception {
+    when(_responseStore.deleteResponse(anyString())).thenReturn(true);
+    delete(OWNED, "admin");
+    delete(UNOWNED, "admin");
+    verify(_responseStore).deleteResponse(OWNED);
+    verify(_responseStore).deleteResponse(UNOWNED);
+
+    when(_responseStore.deleteResponse("missing")).thenReturn(false);
+    WebApplicationException e = expectThrows(WebApplicationException.class,
+        () -> delete("missing", "admin"));
+    assertEquals(e.getResponse().getStatus(), Response.Status.NOT_FOUND.getStatusCode());
   }
 
   @Test
