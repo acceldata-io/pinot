@@ -83,8 +83,9 @@ import org.slf4j.LoggerFactory;
 /// - `success.status` (default `200`): status codes of an answer that may accept the token; `reject.status`
 ///   (default `400,401,403`): the provider rejects the token; anything else, a timeout or a connection failure: the
 ///   provider is unavailable and the request is refused
-/// - `success.condition`: `<JsonPath>` (must be `true`), `<JsonPath> == <value>` or `<JsonPath> != <value>`; false
-///   rejects the token
+/// - `success.condition`: `<JsonPath>` (must be `true`), `<JsonPath> == <value>` or `<JsonPath> != <value>` (value
+///   bare or quoted); false rejects the token, and so does a path missing from the answer, for either operator. An
+///   invalid condition refuses the start
 /// - `map.user` (JsonPath, required), `map.groups`, `map.scopes` (arrays, or strings split by `map.groups.split` /
 ///   `map.scopes.split`, default commas and spaces), `map.expiresAt` with `map.expiresAt.format` `epochSeconds`
 ///   (default), `epochMillis`, `iso8601` or `ttlSeconds`, `map.attribute.<name>`
@@ -225,35 +226,108 @@ final class HttpTokenHandler implements OAuthTokenHandler {
     }
   }
 
-  /// `success.condition`: a JsonPath that must be true, or compared with a literal.
-  private static final class Condition {
+  /// `success.condition`: a JsonPath that must be true, or compared with a literal. Parsed once at start-up: the
+  /// operator is the single `==` or `!=` outside quotes and outside the path's brackets and parentheses (so a filter
+  /// such as `$.roles[?(@ != 'x')]` or a quoted value such as `'a!=b'` does not split the expression), and the value
+  /// is a literal, bare or quoted with `'` or `"`. Anything else refuses the start. A path absent from the answer (or
+  /// null, or an empty match) never meets the condition, whatever the operator: `$.revoked != true` refuses an answer
+  /// without `revoked` instead of accepting it.
+  static final class Condition {
     final JsonPath _path;
     @Nullable
     final String _operator;
     @Nullable
     final String _value;
 
-    Condition(String expression) {
-      String[] parts = expression.trim().split("\\s+(==|!=)\\s+", 2);
-      _path = JsonPath.compile(parts[0].trim());
-      if (parts.length == 2) {
-        _operator = expression.contains("!=") ? "!=" : "==";
-        String value = parts[1].trim();
-        _value = value.length() >= 2 && (value.startsWith("'") && value.endsWith("'")
-            || value.startsWith("\"") && value.endsWith("\"")) ? value.substring(1, value.length() - 1) : value;
-      } else {
+    Condition(String expression, String handler) {
+      String trimmed = expression.trim();
+      int at = operatorIndex(trimmed, handler);
+      String path = (at < 0 ? trimmed : trimmed.substring(0, at)).trim();
+      if (path.isEmpty()) {
+        throw invalid(handler, expression, "no JsonPath before the operator");
+      }
+      try {
+        _path = JsonPath.compile(path);
+      } catch (RuntimeException e) {
+        throw invalid(handler, expression, "invalid JsonPath '" + path + "': " + e.getMessage());
+      }
+      if (at < 0) {
         _operator = null;
         _value = null;
+        return;
       }
+      _operator = trimmed.substring(at, at + 2);
+      String value = trimmed.substring(at + 2).trim();
+      if (value.isEmpty()) {
+        throw invalid(handler, expression, "no value after " + _operator);
+      }
+      char first = value.charAt(0);
+      if (first == '\'' || first == '"') {
+        if (value.length() < 2 || value.indexOf(first, 1) != value.length() - 1) {
+          throw invalid(handler, expression, "the value must be a single quoted literal");
+        }
+        _value = value.substring(1, value.length() - 1);
+      } else {
+        _value = value;
+      }
+    }
+
+    /// Index of the single `==` / `!=` outside quotes, brackets and parentheses, or -1 when there is none.
+    private static int operatorIndex(String expression, String handler) {
+      int found = -1;
+      int depth = 0;
+      char quote = 0;
+      int i = 0;
+      while (i < expression.length()) {
+        char c = expression.charAt(i);
+        if (quote != 0) {
+          if (c == '\\') {
+            i++;
+          } else if (c == quote) {
+            quote = 0;
+          }
+        } else if (c == '\'' || c == '"') {
+          quote = c;
+        } else if (c == '[' || c == '(') {
+          depth++;
+        } else if (c == ']' || c == ')') {
+          if (--depth < 0) {
+            throw invalid(handler, expression, "unbalanced brackets");
+          }
+        } else if (depth == 0 && (c == '=' || c == '!') && i + 1 < expression.length()
+            && expression.charAt(i + 1) == '=') {
+          if (found >= 0) {
+            throw invalid(handler, expression, "more than one == or != outside quotes");
+          }
+          found = i;
+          i++;
+        }
+        i++;
+      }
+      if (quote != 0) {
+        throw invalid(handler, expression, "unterminated quote");
+      }
+      if (depth != 0) {
+        throw invalid(handler, expression, "unbalanced brackets");
+      }
+      return found;
+    }
+
+    private static IllegalArgumentException invalid(String handler, String expression, String reason) {
+      return new IllegalArgumentException("Handler " + handler + ": invalid success.condition '" + expression + "' ("
+          + reason + "); expected <JsonPath>, <JsonPath> == <value> or <JsonPath> != <value>");
     }
 
     boolean test(DocumentContext document) {
       Object actual = document.read(_path);
+      // Missing (read as null under SUPPRESS_EXCEPTIONS), null or an empty match: never met, for either operator
+      if (actual == null || actual instanceof Collection && ((Collection<?>) actual).isEmpty()) {
+        return false;
+      }
       if (_operator == null) {
         return Boolean.TRUE.equals(actual) || "true".equals(actual);
       }
-      boolean equal = actual != null && String.valueOf(actual).equals(_value);
-      return _operator.equals("==") == equal;
+      return _operator.equals("==") == String.valueOf(actual).equals(_value);
     }
   }
 
@@ -346,7 +420,7 @@ final class HttpTokenHandler implements OAuthTokenHandler {
     _successStatus = statuses(config.getProperty("success.status", "200"));
     _rejectStatus = statuses(config.getProperty("reject.status", "400,401,403"));
     String condition = trimToNull(config.getProperty("success.condition"));
-    _condition = condition == null ? null : new Condition(condition);
+    _condition = condition == null ? null : new Condition(condition, _name);
     String userPath = trimToNull(config.getProperty("map.user"));
     if (userPath == null) {
       throw new IllegalArgumentException("Handler " + _name + ": map.user is required");
