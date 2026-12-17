@@ -37,7 +37,7 @@
   <name>Pinot Authentication Samples (standalone)</name>
 
   <properties>
-    <pinot.version>1.5.1.3.3.6.6-SNAPSHOT</pinot.version>
+    <pinot.version>1.5.1.3.3.6.601-SNAPSHOT</pinot.version>
     <maven.compiler.release>17</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <slf4j.version>2.0.17</slf4j.version>
