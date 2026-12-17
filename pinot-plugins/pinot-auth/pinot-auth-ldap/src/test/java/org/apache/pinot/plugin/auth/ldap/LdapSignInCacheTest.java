@@ -25,7 +25,6 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -33,11 +32,6 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntFunction;
-import org.apache.logging.log4j.Level;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.core.LogEvent;
-import org.apache.logging.log4j.core.appender.AbstractAppender;
-import org.apache.logging.log4j.core.config.Property;
 import org.apache.pinot.plugin.auth.spi.AuthenticationException;
 import org.apache.pinot.plugin.auth.spi.PinotPrincipal;
 import org.apache.pinot.spi.env.PinotConfiguration;
@@ -322,7 +316,7 @@ public class LdapSignInCacheTest {
   @Test
   public void testUserNamesCannotForgeLogLines() {
     LdapAuthenticator authenticator = authenticator();
-    try (LogCapture log = new LogCapture()) {
+    try (LogCapture log = new LogCapture(LdapAuthenticator.class)) {
       // A user name with CR/LF, as a client can put into a Basic header, would otherwise start a forged log line
       refused(authenticator, "mallory\r\nINFO LDAP sign-in of 'admin' accepted", "x");
       assertEquals(log._lines.size(), 1, log._lines.toString());
@@ -340,7 +334,7 @@ public class LdapSignInCacheTest {
   @Test
   public void testThrottledUserIsLoggedOncePerWindow() {
     LdapAuthenticator authenticator = authenticator("failure.max.attempts", "2");
-    try (LogCapture log = new LogCapture()) {
+    try (LogCapture log = new LogCapture(LdapAuthenticator.class)) {
       for (int i = 0; i < 12; i++) {
         refused(authenticator, "alice", "guess-" + i);
       }
@@ -363,38 +357,6 @@ public class LdapSignInCacheTest {
       }
       assertEquals(_ldap.binds(ALICE_DN), 4);
       assertEquals(log.count("too many wrong passwords"), 3, log._lines.toString());
-    }
-  }
-
-  /// Captures what [LdapAuthenticator] logs at INFO and above.
-  private static final class LogCapture implements AutoCloseable {
-    final List<String> _lines = new CopyOnWriteArrayList<>();
-    private final org.apache.logging.log4j.core.Logger _logger =
-        (org.apache.logging.log4j.core.Logger) LogManager.getLogger(LdapAuthenticator.class);
-    private final Level _level = _logger.getLevel();
-    private final AbstractAppender _appender =
-        new AbstractAppender("ldap-log-capture", null, null, true, Property.EMPTY_ARRAY) {
-          @Override
-          public void append(LogEvent event) {
-            _lines.add(event.getLevel() + " " + event.getMessage().getFormattedMessage());
-          }
-        };
-
-    LogCapture() {
-      _appender.start();
-      _logger.addAppender(_appender);
-      _logger.setLevel(Level.INFO);
-    }
-
-    long count(String text) {
-      return _lines.stream().filter(line -> line.contains(text)).count();
-    }
-
-    @Override
-    public void close() {
-      _logger.removeAppender(_appender);
-      _logger.setLevel(_level);
-      _appender.stop();
     }
   }
 }
