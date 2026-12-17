@@ -96,6 +96,8 @@ final class EmbeddedLdap implements AutoCloseable {
   final int _ldapPort;
   final int _ldapsPort;
   final int _otherHostPort;
+  /// The certificate of the `ldaps` listener (self-signed: its own private CA)
+  final Certificate _certificate;
   final AtomicInteger _binds = new AtomicInteger();
   /// Active Directory style account lockout: after this many wrong passwords an account refuses every bind, also with
   /// the right password (0 = off).
@@ -105,6 +107,11 @@ final class EmbeddedLdap implements AutoCloseable {
   final List<String> _searchFilters = new CopyOnWriteArrayList<>();
   /// Active Directory style search references sent with every subtree search from the base (off by default).
   volatile boolean _sendReferences;
+  /// A search reference to this URL sent with every search of the base `_referenceBase` (off when null).
+  @Nullable
+  volatile String _referenceBase;
+  @Nullable
+  volatile String _referenceUrl;
   /// Access rule of many directories: a user bound as an entry under ou=people may read only that entry (searches of
   /// any other base answer "no such object", as OpenLDAP does for a base the connection may not read). Off by default.
   volatile boolean _usersReadOnlySelf;
@@ -212,6 +219,10 @@ final class EmbeddedLdap implements AutoCloseable {
           request.sendSearchReference(new SearchResultReference(
               new String[]{"ldap://ForestDnsZones.example.com/DC=ForestDnsZones," + BASE}, null));
         }
+        String referenceBase = _referenceBase;
+        if (referenceBase != null && referenceBase.equalsIgnoreCase(search.getBaseDN())) {
+          request.sendSearchReference(new SearchResultReference(new String[]{_referenceUrl}, null));
+        }
         String filter = search.getFilter().toString();
         _searchFilters.add(filter);
         Filter inChain = findInChain(search.getFilter());
@@ -243,15 +254,33 @@ final class EmbeddedLdap implements AutoCloseable {
     _ldapsPort = _server.getListenPort("ldaps");
     _otherHostPort = _server.getListenPort("ldaps-other-host");
 
+    _certificate = certificate(serverKeyStore);
+    _truststore = truststore(Map.of("ldap", _certificate, "other-host", certificate(otherHostKeyStore)));
+  }
+
+  /// A trust store (password alias `ldap.truststore.password`) that trusts the `ldaps` listeners of these servers.
+  static File truststore(EmbeddedLdap... servers)
+      throws Exception {
+    Map<String, Certificate> certificates = new HashMap<>();
+    for (int i = 0; i < servers.length; i++) {
+      certificates.put("ldap-" + i, servers[i]._certificate);
+    }
+    return truststore(certificates);
+  }
+
+  private static File truststore(Map<String, Certificate> certificates)
+      throws Exception {
     KeyStore trust = KeyStore.getInstance("PKCS12");
     trust.load(null, null);
-    trust.setCertificateEntry("ldap", certificate(serverKeyStore));
-    trust.setCertificateEntry("other-host", certificate(otherHostKeyStore));
-    _truststore = File.createTempFile("ldap-trust", ".p12");
-    _truststore.deleteOnExit();
-    try (OutputStream out = new FileOutputStream(_truststore)) {
+    for (Map.Entry<String, Certificate> certificate : certificates.entrySet()) {
+      trust.setCertificateEntry(certificate.getKey(), certificate.getValue());
+    }
+    File file = File.createTempFile("ldap-trust", ".p12");
+    file.deleteOnExit();
+    try (OutputStream out = new FileOutputStream(file)) {
       trust.store(out, TRUSTSTORE_PASSWORD.toCharArray());
     }
+    return file;
   }
 
   @Nullable

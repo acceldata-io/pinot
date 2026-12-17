@@ -140,6 +140,77 @@ public class LdapGroupsTest {
   }
 
   @Test
+  public void testFollowedReferralToAnotherServerUsesTheTrustStore()
+      throws Exception {
+    // The groups live on a second LDAPS server, signed by its own private CA; the first server refers group searches
+    // to it. The connection JNDI opens to follow the referral (during the search, after the context was created) must
+    // check that server's certificate against truststore.path too, not the JVM's default trust store
+    try (EmbeddedLdap remote = new EmbeddedLdap("dn: cn=remote-team," + GROUPS, "objectClass: groupOfNames",
+        "cn: remote-team", "member: uid=alice," + PEOPLE)) {
+      _ldap._referenceBase = GROUPS;
+      _ldap._referenceUrl = "ldaps://localhost:" + remote._ldapsPort + "/" + GROUPS;
+      try {
+        Map<String, Object> config = config("group.mode", "search", "group.search.base", GROUPS, "referral", "follow",
+            "truststore.path", EmbeddedLdap.truststore(_ldap, remote).getAbsolutePath());
+        PinotPrincipal alice = authenticator(config).authenticate(basic("alice", "alice-pw"));
+        assertEquals(alice.getGroups(), Set.of("analysts", "remote-team"));
+        // Without following, the referred groups are not seen
+        config.put("referral", "ignore");
+        alice = authenticator(config).authenticate(basic("alice", "alice-pw"));
+        assertEquals(alice.getGroups(), Set.of("analysts"));
+        // The referred server's certificate is checked: a trust store without it refuses the sign-in
+        config.put("referral", "follow");
+        config.put("truststore.path", EmbeddedLdap.truststore(_ldap).getAbsolutePath());
+        AuthenticationException e = expectThrows(AuthenticationException.class,
+            () -> authenticator(config).authenticate(basic("alice", "alice-pw")));
+        assertEquals(e.getMessage(), "Directory unavailable");
+      } finally {
+        _ldap._referenceBase = null;
+        _ldap._referenceUrl = null;
+      }
+    }
+  }
+
+  @Test
+  public void testFollowedReferralFromStartTlsUsesTheTrustStore()
+      throws Exception {
+    // As above with StartTLS to the first server: the referred LDAPS server's certificate is checked against
+    // truststore.path, and a referral to a plain ldap:// server is refused (JNDI would bind there without StartTLS,
+    // sending the password in clear text)
+    try (EmbeddedLdap remote = new EmbeddedLdap("dn: cn=remote-team," + GROUPS, "objectClass: groupOfNames",
+        "cn: remote-team", "member: uid=alice," + PEOPLE)) {
+      _ldap._referenceBase = GROUPS;
+      _ldap._referenceUrl = "ldaps://localhost:" + remote._ldapsPort + "/" + GROUPS;
+      try {
+        Map<String, Object> config = config("urls", "ldap://localhost:" + _ldap._ldapPort, "start.tls", "true",
+            "group.mode", "search", "group.search.base", GROUPS, "referral", "follow",
+            "truststore.path", EmbeddedLdap.truststore(_ldap, remote).getAbsolutePath());
+        for (String bindMode : new String[]{"search", "direct"}) {
+          config.put("bind.mode", bindMode);
+          config.put("user.dn.pattern", "uid={0}," + PEOPLE);
+          PinotPrincipal alice = authenticator(config).authenticate(basic("alice", "alice-pw"));
+          assertEquals(alice.getGroups(), Set.of("analysts", "remote-team"), bindMode);
+        }
+        config.put("bind.mode", "search");
+        // The referred server's certificate is checked: a trust store without it refuses the sign-in
+        Map<String, Object> untrusted = new java.util.HashMap<>(config);
+        untrusted.put("truststore.path", EmbeddedLdap.truststore(_ldap).getAbsolutePath());
+        AuthenticationException e = expectThrows(AuthenticationException.class,
+            () -> authenticator(untrusted).authenticate(basic("alice", "alice-pw")));
+        assertEquals(e.getMessage(), "Directory unavailable");
+        // A referral to plain ldap:// is not followed in clear text
+        _ldap._referenceUrl = "ldap://localhost:" + remote._ldapPort + "/" + GROUPS;
+        e = expectThrows(AuthenticationException.class,
+            () -> authenticator(config).authenticate(basic("alice", "alice-pw")));
+        assertEquals(e.getMessage(), "Directory unavailable");
+      } finally {
+        _ldap._referenceBase = null;
+        _ldap._referenceUrl = null;
+      }
+    }
+  }
+
+  @Test
   public void testCaseOfNames() {
     PinotPrincipal dave = authenticator(config()).authenticate(basic("dave", "dave-pw"));
     assertEquals(dave.getUser(), "dave");

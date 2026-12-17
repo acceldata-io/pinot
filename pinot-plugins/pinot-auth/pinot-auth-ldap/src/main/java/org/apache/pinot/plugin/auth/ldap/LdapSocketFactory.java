@@ -26,12 +26,24 @@ import javax.net.SocketFactory;
 import javax.net.ssl.SSLSocketFactory;
 
 
-/// The TLS socket factory of LDAPS connections when a truststore is configured. JNDI accepts only a class name
-/// (`java.naming.ldap.factory.socket`) and calls its static `getDefault()` while it opens the connection, in the thread
-/// that creates the context; [LdapDirectory] sets the factory of its truststore for that thread around each context
-/// creation, so several authenticators (or tests) with different truststores do not interfere.
+/// The socket factory of the directory's connections with LDAPS and with StartTLS. JNDI accepts only a class name
+/// (`java.naming.ldap.factory.socket`) and calls its static `getDefault()` whenever it opens a connection, in the
+/// thread that runs the operation: when a context is created, and also later, inside a search or a read, when it
+/// follows a referral to another server (`referral=follow`). [LdapDirectory] therefore sets the factory of its
+/// truststore for the calling thread ([#use]; none: the JVM's default trust store) for as long as it works with its
+/// contexts (it opens and closes them within one sign-in), and restores what was set before when done, so several
+/// authenticators (or tests) with different truststores do not interfere and nothing stays set on the thread
+/// afterwards.
 ///
-/// Host name verification stays on: JNDI sets the `LDAPS` endpoint identification on the sockets it gets from here.
+/// JNDI uses the factory for every connection of a context and of the referral contexts created from it, whatever the
+/// scheme of their URL. With StartTLS the connection to the configured server must be plain (TLS is layered over it
+/// by the StartTLS negotiation): [LdapDirectory] opens it within [#plainConnections], where `getDefault()` gives
+/// plain sockets. Connections JNDI opens later to follow referrals get TLS sockets checked against the truststore:
+/// an `ldaps://` referral works as with LDAPS, and an `ldap://` referral fails instead of sending the password in
+/// clear text (JNDI never negotiates StartTLS on a referral).
+///
+/// Host name verification stays on: JNDI sets the `LDAPS` endpoint identification on the TLS sockets it gets from
+/// here.
 ///
 /// StartTLS: [#forStartTls] gives the factory `StartTlsResponse.negotiate` layers TLS over the open connection with.
 /// JNDI's connect and read timeouts do not cover that handshake (it reads the socket directly, in the calling thread),
@@ -39,6 +51,8 @@ import javax.net.ssl.SSLSocketFactory;
 /// the handshake, for JNDI's reader thread, which waits on the socket for as long as the connection is open.
 public final class LdapSocketFactory extends SSLSocketFactory {
   private static final ThreadLocal<SSLSocketFactory> CURRENT = new ThreadLocal<>();
+  /// Set while the plain connection of a StartTLS context is opened (see [#plainConnections])
+  private static final ThreadLocal<Boolean> PLAIN = new ThreadLocal<>();
 
   private final SSLSocketFactory _delegate;
   /// StartTLS only: read timeout of the handshake, in milliseconds (0: none)
@@ -55,6 +69,9 @@ public final class LdapSocketFactory extends SSLSocketFactory {
 
   /// Called by JNDI.
   public static SocketFactory getDefault() {
+    if (PLAIN.get() != null) {
+      return SocketFactory.getDefault();
+    }
     SSLSocketFactory current = CURRENT.get();
     return new LdapSocketFactory(current != null ? current : (SSLSocketFactory) SSLSocketFactory.getDefault(), 0);
   }
@@ -77,12 +94,34 @@ public final class LdapSocketFactory extends SSLSocketFactory {
     }
   }
 
-  static void set(SSLSocketFactory factory) {
-    CURRENT.set(factory);
+  /// Makes `factory` (null: the JVM's default) the one JNDI gets on this thread until the returned scope is closed,
+  /// which restores the factory set before (scopes nest).
+  static Scope use(@Nullable SSLSocketFactory factory) {
+    return set(CURRENT, factory);
   }
 
-  static void clear() {
-    CURRENT.remove();
+  /// Until the returned scope is closed, JNDI gets plain sockets on this thread: for the connection of a StartTLS
+  /// context to the configured server, before TLS is negotiated over it.
+  static Scope plainConnections() {
+    return set(PLAIN, Boolean.TRUE);
+  }
+
+  private static <T> Scope set(ThreadLocal<T> local, @Nullable T value) {
+    T previous = local.get();
+    local.set(value);
+    return () -> {
+      if (previous != null) {
+        local.set(previous);
+      } else {
+        local.remove();
+      }
+    };
+  }
+
+  /// See [#use].
+  interface Scope extends AutoCloseable {
+    @Override
+    void close();
   }
 
   @Override
