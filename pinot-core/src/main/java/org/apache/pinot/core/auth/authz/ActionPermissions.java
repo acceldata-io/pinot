@@ -34,9 +34,12 @@ import org.apache.pinot.plugin.auth.spi.Permission;
 /// Access types: `query`, `read_metadata`, `manage_table`, `manage_segments`, `manage_ingestion`, `rebalance`,
 /// `manage_tasks`, `manage_quotas`, `manage_database`, `manage_queries`, `manage_tenants_instances`,
 /// `manage_cluster_config`, `manage_zookeeper`, `manage_users`. Reads of metadata need `READ`; changes need `CREATE`,
-/// `UPDATE` or `DELETE` by what they do; ZooKeeper and user management need `ADMIN`. `GetAuth` (the UI sign-in check)
-/// only needs an authenticated principal. `DownloadSegment` needs `READ`, but exposes raw rows: authorizers must not
-/// grant it to principals restricted by row filters.
+/// `UPDATE` or `DELETE` by what they do; ZooKeeper and user management need `ADMIN`. Every `manage_cluster_config`
+/// action needs `ADMIN` too, reads included: logs hold query text, and cluster and component configurations hold
+/// settings (some secret), so a native `READ` rule must not reach them, just as Ranger tells them apart from metadata
+/// reads by their access type (and as the server and Minion admin APIs already require). `GetAuth` (the UI sign-in
+/// check) only needs an authenticated principal. `DownloadSegment` needs `READ`, but exposes raw rows: authorizers must
+/// not grant it to principals restricted by row filters.
 public final class ActionPermissions {
   /// The requirement of one action.
   public static final class Requirement {
@@ -82,9 +85,9 @@ public final class ActionPermissions {
     put(TargetType.CLUSTER, Actions.Cluster.CREATE_TASK, Permission.UPDATE, "manage_tasks");
     put(TargetType.CLUSTER, Actions.Cluster.CREATE_TENANT, Permission.CREATE, "manage_tenants_instances");
     put(TargetType.CLUSTER, Actions.Cluster.CREATE_USER, Permission.ADMIN, "manage_users");
-    put(TargetType.CLUSTER, Actions.Cluster.DEBUG_RESOURCE_USAGE, Permission.UPDATE, "manage_cluster_config");
+    put(TargetType.CLUSTER, Actions.Cluster.DEBUG_RESOURCE_USAGE, Permission.ADMIN, "manage_cluster_config");
     put(TargetType.CLUSTER, Actions.Cluster.DEBUG_TASK, Permission.UPDATE, "manage_tasks");
-    put(TargetType.CLUSTER, Actions.Cluster.DELETE_CLUSTER_CONFIG, Permission.UPDATE, "manage_cluster_config");
+    put(TargetType.CLUSTER, Actions.Cluster.DELETE_CLUSTER_CONFIG, Permission.ADMIN, "manage_cluster_config");
     put(TargetType.CLUSTER, Actions.Cluster.DELETE_DATABASE, Permission.DELETE, "manage_database");
     put(TargetType.CLUSTER, Actions.Cluster.DELETE_INSTANCE, Permission.DELETE, "manage_tenants_instances");
     put(TargetType.CLUSTER, Actions.Cluster.DELETE_QUERY_WORKLOAD_CONFIG, Permission.UPDATE, "manage_queries");
@@ -95,24 +98,24 @@ public final class ActionPermissions {
     put(TargetType.CLUSTER, Actions.Cluster.DELETE_ZNODE, Permission.ADMIN, "manage_zookeeper");
     put(TargetType.CLUSTER, Actions.Cluster.ESTIMATE_UPSERT_MEMORY, Permission.READ, "manage_table");
     put(TargetType.CLUSTER, Actions.Cluster.EXECUTE_TASK, Permission.UPDATE, "manage_tasks");
-    put(TargetType.CLUSTER, Actions.Cluster.GET_ADMIN_INFO, Permission.READ, "manage_cluster_config");
+    put(TargetType.CLUSTER, Actions.Cluster.GET_ADMIN_INFO, Permission.ADMIN, "manage_cluster_config");
     put(TargetType.CLUSTER, Actions.Cluster.GET_APPLICATION_QUERY_QUOTA, Permission.READ, "read_metadata");
-    put(TargetType.CLUSTER, Actions.Cluster.GET_APP_CONFIG, Permission.READ, "manage_cluster_config");
+    put(TargetType.CLUSTER, Actions.Cluster.GET_APP_CONFIG, Permission.ADMIN, "manage_cluster_config");
     authenticatedOnly(TargetType.CLUSTER, Actions.Cluster.GET_AUTH);
     put(TargetType.CLUSTER, Actions.Cluster.GET_BROKER, Permission.READ, "read_metadata");
-    put(TargetType.CLUSTER, Actions.Cluster.GET_CLUSTER_CONFIG, Permission.READ, "manage_cluster_config");
+    put(TargetType.CLUSTER, Actions.Cluster.GET_CLUSTER_CONFIG, Permission.ADMIN, "manage_cluster_config");
     put(TargetType.CLUSTER, Actions.Cluster.GET_DATABASE, Permission.READ, "read_metadata");
     put(TargetType.CLUSTER, Actions.Cluster.GET_DATABASE_QUERY_QUOTA, Permission.READ, "read_metadata");
     put(TargetType.CLUSTER, Actions.Cluster.GET_DATABASE_QUOTA, Permission.READ, "read_metadata");
     put(TargetType.CLUSTER, Actions.Cluster.GET_FORCE_COMMIT_STATUS, Permission.READ, "read_metadata");
-    put(TargetType.CLUSTER, Actions.Cluster.GET_GROOVY_STATIC_ANALYZER_CONFIG, Permission.READ,
+    put(TargetType.CLUSTER, Actions.Cluster.GET_GROOVY_STATIC_ANALYZER_CONFIG, Permission.ADMIN,
         "manage_cluster_config");
     put(TargetType.CLUSTER, Actions.Cluster.GET_HEALTH, Permission.READ, "read_metadata");
     put(TargetType.CLUSTER, Actions.Cluster.GET_INSTANCE, Permission.READ, "read_metadata");
     put(TargetType.CLUSTER, Actions.Cluster.GET_INSTANCE_PARTITIONS, Permission.READ, "read_metadata");
     put(TargetType.CLUSTER, Actions.Cluster.GET_INSTANCE_QUERY_WORKLOAD_CONFIG, Permission.READ, "manage_queries");
-    put(TargetType.CLUSTER, Actions.Cluster.GET_LOGGER, Permission.READ, "manage_cluster_config");
-    put(TargetType.CLUSTER, Actions.Cluster.GET_LOG_FILE, Permission.READ, "manage_cluster_config");
+    put(TargetType.CLUSTER, Actions.Cluster.GET_LOGGER, Permission.ADMIN, "manage_cluster_config");
+    put(TargetType.CLUSTER, Actions.Cluster.GET_LOG_FILE, Permission.ADMIN, "manage_cluster_config");
     put(TargetType.CLUSTER, Actions.Cluster.GET_QUERY_WORKLOAD_CONFIG, Permission.READ, "manage_queries");
     put(TargetType.CLUSTER, Actions.Cluster.GET_REBALANCE_STATUS, Permission.READ, "read_metadata");
     put(TargetType.CLUSTER, Actions.Cluster.GET_RESPONSE_STORE, Permission.READ, "manage_queries");
@@ -140,13 +143,13 @@ public final class ActionPermissions {
     put(TargetType.CLUSTER, Actions.Cluster.STOP_TASK, Permission.UPDATE, "manage_tasks");
     put(TargetType.CLUSTER, Actions.Cluster.UPDATE_APPLICATION_QUOTA, Permission.UPDATE, "manage_quotas");
     put(TargetType.CLUSTER, Actions.Cluster.UPDATE_BROKER_RESOURCE, Permission.UPDATE, "rebalance");
-    put(TargetType.CLUSTER, Actions.Cluster.UPDATE_CLUSTER_CONFIG, Permission.UPDATE, "manage_cluster_config");
+    put(TargetType.CLUSTER, Actions.Cluster.UPDATE_CLUSTER_CONFIG, Permission.ADMIN, "manage_cluster_config");
     put(TargetType.CLUSTER, Actions.Cluster.UPDATE_DATABASE_QUOTA, Permission.UPDATE, "manage_quotas");
-    put(TargetType.CLUSTER, Actions.Cluster.UPDATE_GROOVY_STATIC_ANALYZER_CONFIG, Permission.UPDATE,
+    put(TargetType.CLUSTER, Actions.Cluster.UPDATE_GROOVY_STATIC_ANALYZER_CONFIG, Permission.ADMIN,
         "manage_cluster_config");
     put(TargetType.CLUSTER, Actions.Cluster.UPDATE_INSTANCE, Permission.UPDATE, "manage_tenants_instances");
     put(TargetType.CLUSTER, Actions.Cluster.UPDATE_INSTANCE_PARTITIONS, Permission.UPDATE, "rebalance");
-    put(TargetType.CLUSTER, Actions.Cluster.UPDATE_LOGGER, Permission.UPDATE, "manage_cluster_config");
+    put(TargetType.CLUSTER, Actions.Cluster.UPDATE_LOGGER, Permission.ADMIN, "manage_cluster_config");
     put(TargetType.CLUSTER, Actions.Cluster.UPDATE_QPS, Permission.UPDATE, "manage_quotas");
     put(TargetType.CLUSTER, Actions.Cluster.UPDATE_QUERY_WORKLOAD_CONFIG, Permission.UPDATE, "manage_queries");
     put(TargetType.CLUSTER, Actions.Cluster.UPDATE_TASK_QUEUE, Permission.UPDATE, "manage_tasks");

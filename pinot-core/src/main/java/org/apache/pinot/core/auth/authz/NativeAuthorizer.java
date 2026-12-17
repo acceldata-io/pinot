@@ -59,7 +59,9 @@ import org.slf4j.LoggerFactory;
 /// rule.admins.tables=*
 /// ```
 /// - `users` / `groups`: who the rule is for (at least one); groups come from the authentication method.
-/// - `permissions`: `READ`, `CREATE`, `UPDATE`, `DELETE`, `ADMIN`, `ALL`.
+/// - `permissions`: `READ`, `CREATE`, `UPDATE`, `DELETE`, `ADMIN`, `ALL`. A permission grants only itself (`ALL`
+///   grants every one): `ADMIN` is what ZooKeeper, users, cluster and component configuration, loggers and log files
+///   need, reads included (see [ActionPermissions]), so `READ` does not reach them.
 /// - `tables` (required) and `excludeTables`: table names or globs (`*`, `?`), matched against `<database>.<table>`
 ///   and, for the default database, also against the plain table name. `*` and `?` never match the dot between
 ///   database and table: `orders_*` is the tables of the default database whose name starts with `orders_` (not

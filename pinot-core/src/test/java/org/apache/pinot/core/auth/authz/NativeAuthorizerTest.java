@@ -176,6 +176,41 @@ public class NativeAuthorizerTest {
   }
 
   @Test
+  public void testLogsAndConfigurationNeedAdmin() {
+    NativeAuthorizer authorizer = authorizer(
+        "rules", "readers,writers,operators,admins",
+        "rule.readers.users", "reader",
+        "rule.readers.permissions", "READ",
+        "rule.readers.tables", "*",
+        "rule.writers.users", "writer",
+        "rule.writers.permissions", "READ,CREATE,UPDATE,DELETE",
+        "rule.writers.tables", "*",
+        "rule.operators.users", "operator",
+        "rule.operators.permissions", "ADMIN",
+        "rule.operators.tables", "*",
+        "rule.admins.users", "admin",
+        "rule.admins.permissions", "ALL",
+        "rule.admins.tables", "*");
+    for (String action : List.of(Actions.Cluster.GET_LOG_FILE, Actions.Cluster.GET_LOGGER,
+        Actions.Cluster.GET_APP_CONFIG, Actions.Cluster.GET_CLUSTER_CONFIG, Actions.Cluster.GET_ADMIN_INFO,
+        Actions.Cluster.UPDATE_LOGGER, Actions.Cluster.UPDATE_CLUSTER_CONFIG)) {
+      // A cluster-wide reader or writer reads metadata, but not logs (query text) or configurations
+      assertFalse(allowed(authorizer, principal("reader"), TargetType.CLUSTER, null, action), action);
+      assertFalse(allowed(authorizer, principal("writer"), TargetType.CLUSTER, null, action), action);
+      assertTrue(allowed(authorizer, principal("operator"), TargetType.CLUSTER, null, action), action);
+      assertTrue(allowed(authorizer, principal("admin"), TargetType.CLUSTER, null, action), action);
+    }
+    assertTrue(allowed(authorizer, principal("reader"), TargetType.CLUSTER, null, Actions.Cluster.GET_TABLE));
+    // BasicAuth principals moved to native rules: full access by default, explicit READ no longer reads logs
+    NativeAuthorizer legacy = authorizer(
+        NativeAuthorizer.LEGACY_PRINCIPALS, "admin,user",
+        NativeAuthorizer.LEGACY_PRINCIPALS + ".user.permissions", "READ");
+    assertTrue(allowed(legacy, principal("admin"), TargetType.CLUSTER, null, Actions.Cluster.GET_LOG_FILE));
+    assertFalse(allowed(legacy, principal("user"), TargetType.CLUSTER, null, Actions.Cluster.GET_LOG_FILE));
+    assertTrue(allowed(legacy, principal("user"), TargetType.CLUSTER, null, Actions.Cluster.GET_TABLE));
+  }
+
+  @Test
   public void testRowFilters() {
     NativeAuthorizer authorizer = authorizer(
         "rules", "south,north,all_orders",
