@@ -465,6 +465,14 @@ final class HttpTokenHandler implements OAuthTokenHandler {
         hostOf(config.getProperty("request.url")), _enrich != null, _issuer);
   }
 
+  /// Releases the HTTP client of a handler with its own TLS context (mutual TLS).
+  @Override
+  public void close() {
+    if (_http != null) {
+      _http.close();
+    }
+  }
+
   @Nullable
   String getIssuer() {
     return _issuer;
