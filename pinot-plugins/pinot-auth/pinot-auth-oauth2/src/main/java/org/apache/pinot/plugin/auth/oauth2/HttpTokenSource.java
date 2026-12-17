@@ -80,7 +80,7 @@ public class HttpTokenSource implements OAuthTokenSource {
     _values.put("client.id", config.getProperty("client.id", ""));
     List<String> aliases = _call.secretAliases();
     for (String alias : aliases) {
-      _values.put("secret:" + alias, new String(context.getSecretResolver().resolve(alias)));
+      _values.put(RequestTemplate.secretKey(alias), new String(context.getSecretResolver().resolve(alias)));
     }
     String tokenPath = config.getProperty("map.token");
     if (tokenPath == null || tokenPath.trim().isEmpty()) {

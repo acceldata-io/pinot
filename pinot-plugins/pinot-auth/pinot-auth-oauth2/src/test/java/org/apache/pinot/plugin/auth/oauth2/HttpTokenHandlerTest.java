@@ -220,6 +220,33 @@ public class HttpTokenHandlerTest {
     expectThrows(AuthenticationException.class, () -> handler(settings()).validate("evil\r\nX-Injected: 1"));
   }
 
+  /// Spaces around a secret alias name the same secret everywhere: resolved at start and rendered into the request,
+  /// never rendered empty. A secret placeholder that names no alias, or an unknown alias, refuses the start.
+  @Test
+  public void testSecretPlaceholderWithSpaces() {
+    answer("/v2/check", 200, valid(NOW + 600));
+    Map<String, Object> settings = settings();
+    settings.put("request.url", _base + "/v2/check");
+    settings.put("request.method", "POST");
+    settings.put("request.body", "{\"token\":\"${ token }\",\"key\":\"${secret: idm.api.key }\"}");
+    handler(settings).validate("tok");
+    assertEquals(_requests.get(0)[4], "{\"token\":\"tok\",\"key\":\"k3y\"}");
+
+    Map<String, Object> unknown = settings();
+    unknown.put("request.header.key", "X-Key: ${secret: missing }");
+    expectThrows(IllegalArgumentException.class, () -> handler(unknown));
+    Map<String, Object> noAlias = settings();
+    noAlias.put("request.header.key", "X-Key: ${secret: }");
+    expectThrows(IllegalArgumentException.class, () -> handler(noAlias));
+
+    RequestTemplate template = new RequestTemplate("a=${ secret:x }&b=${secret:x}&c=${client.id}",
+        RequestTemplate.Encoding.TEXT, RequestTemplate.names("client.id"), "test");
+    assertEquals(template.secretAliases(), List.of("x"));
+    assertEquals(template.render(Map.of(RequestTemplate.secretKey("x"), "v", "client.id", "c")), "a=v&b=v&c=c");
+    // A value left out is never rendered as an empty string
+    expectThrows(IllegalStateException.class, () -> template.render(Map.of(RequestTemplate.secretKey("x"), "v")));
+  }
+
   @Test
   public void testInvalidAndExpired() {
     HttpTokenHandler handler = handler(settings());
