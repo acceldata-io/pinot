@@ -22,6 +22,7 @@ import com.google.common.base.Preconditions;
 import com.google.protobuf.ByteString;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import javax.annotation.Nullable;
 import org.apache.commons.collections4.CollectionUtils;
@@ -44,6 +45,7 @@ public class ServerGrpcRequestBuilder {
   private String _sql;
   private BrokerRequest _brokerRequest;
   private List<String> _segments;
+  private Map<String, String> _authHeaders = Map.of();
 
   public ServerGrpcRequestBuilder setRequestId(long requestId) {
     _requestId = requestId;
@@ -87,11 +89,22 @@ public class ServerGrpcRequestBuilder {
     return this;
   }
 
+  /// Credential headers of the caller (e.g. `Authorization`). The server authenticates gRPC queries with the request
+  /// metadata, whose keys it reads in lower case, not with call headers: the headers are added to the metadata with
+  /// lower-case names.
+  public ServerGrpcRequestBuilder setAuthHeaders(Map<String, String> authHeaders) {
+    _authHeaders = authHeaders;
+    return this;
+  }
+
   public Server.ServerRequest build() {
     Preconditions.checkState(_payloadType != null && CollectionUtils.isNotEmpty(_segments),
         "Query and segmentsToQuery must be set");
 
     Map<String, String> metadata = new HashMap<>();
+    for (Map.Entry<String, String> header : _authHeaders.entrySet()) {
+      metadata.put(header.getKey().toLowerCase(Locale.ROOT), header.getValue());
+    }
     metadata.put(Request.MetadataKeys.REQUEST_ID, Long.toString(_requestId));
     String cid = _cid != null ? _cid : Long.toString(_requestId);
     metadata.put(Request.MetadataKeys.CORRELATION_ID, cid);

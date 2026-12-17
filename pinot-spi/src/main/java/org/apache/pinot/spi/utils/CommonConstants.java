@@ -336,7 +336,9 @@ public class CommonConstants {
     public static final String ROUTING_TABLE_CONFIG_PREFIX = "pinot.broker.routing.table";
     public static final String ACCESS_CONTROL_CONFIG_PREFIX = "pinot.broker.access.control";
     /**
-     * Namespace for service credentials used by the broker when invoking Server admin APIs.
+     * Namespace for service credentials used by the broker when invoking Server admin APIs and when sending queries to
+     * Servers over gRPC. With the gRPC request handler the credential is sent in the gRPC request metadata: enable TLS
+     * for the broker-to-server gRPC channel when that network is not trusted.
      */
     public static final String SERVER_ADMIN_AUTH_PREFIX = "pinot.broker.server.admin.auth";
     public static final String METRICS_CONFIG_PREFIX = "pinot.broker.metrics";
