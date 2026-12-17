@@ -25,7 +25,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 import javax.ws.rs.NotAuthorizedException;
+import javax.ws.rs.core.HttpHeaders;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
@@ -36,10 +38,12 @@ import org.apache.pinot.common.request.BrokerRequest;
 import org.apache.pinot.common.utils.BcryptUtils;
 import org.apache.pinot.core.auth.BasicAuthPrincipal;
 import org.apache.pinot.core.auth.BasicAuthPrincipalUtils;
+import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.core.auth.ZkBasicAuthPrincipal;
 import org.apache.pinot.spi.auth.AuthorizationResult;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
+import org.apache.pinot.spi.config.user.RoleType;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 
@@ -121,6 +125,23 @@ public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
       return new TableAuthorizationResult(failedTables);
     }
 
+    /// Cluster-level actions are decided by [BasicAuthAccessControlFactory#hasClusterAccess], by permissions and table
+    /// scope. A ZooKeeper permissions list can only hold CREATE, READ, UPDATE and DELETE, so the `ADMIN` role stands
+    /// for the `admin` permission (needed by the administrative APIs); it does not lift the table scope rule. Table
+    /// access is decided by the authorize methods.
+    @Override
+    public boolean hasAccess(@Nullable HttpHeaders httpHeaders, TargetType targetType, String targetId,
+        String action) {
+      if (targetType != TargetType.CLUSTER) {
+        return true;
+      }
+      ZkBasicAuthPrincipal principal =
+          getPrincipalAuth(BasicAuthAccessControlFactory.authorizationTokens(httpHeaders))
+              .orElseThrow(() -> new NotAuthorizedException("Basic"));
+      return BasicAuthAccessControlFactory.hasClusterAccess(principal,
+          RoleType.ADMIN.name().equals(principal.getRole()), action);
+    }
+
     /// Users are identified by their user name, which the password is checked against.
     @Override
     public String getPrincipalName(RequesterIdentity requesterIdentity) {
@@ -128,7 +149,10 @@ public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
     }
 
     private Optional<ZkBasicAuthPrincipal> getPrincipalAuth(RequesterIdentity requesterIdentity) {
-      Collection<String> tokens = extractAuthorizationTokens(requesterIdentity);
+      return getPrincipalAuth(extractAuthorizationTokens(requesterIdentity));
+    }
+
+    private Optional<ZkBasicAuthPrincipal> getPrincipalAuth(Collection<String> tokens) {
       if (tokens == null || tokens.isEmpty()) {
         return Optional.empty();
       }
