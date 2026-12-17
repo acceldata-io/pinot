@@ -165,24 +165,23 @@ public class DedupKeyStore implements AutoCloseable {
       for (iterator.seekToFirst(); iterator.isValid(); iterator.next()) {
         byte[] value = iterator.value();
         numKeys++;
-        if (MetadataCodec.decodeDedupTime(value) < smallestTimeToKeep
+        if ((numKeys & 1023) == 0 && _cancelled) {
+          break;
+        }
+        if (value.length < MetadataCodec.DEDUP_VALUE_SIZE
+            || MetadataCodec.decodeDedupTime(value) < smallestTimeToKeep
             || _segmentRegistry.getSegment(MetadataCodec.decodeSegmentId(value)) == null) {
           toDelete.add(iterator.key());
           toDeleteValues.add(value);
           if (toDelete.size() >= DELETE_BATCH_SIZE) {
             numDeleted += deleteIfUnchanged(toDelete, toDeleteValues);
-            if (_cancelled) {
-              break;
-            }
           }
         } else {
           referencedIds.add(MetadataCodec.decodeSegmentId(value));
         }
-        if (maxKeysPerSecond > 0 && numKeys % 1000 == 0) {
-          if (_cancelled) {
-            break;
-          }
-          PrimaryKeyLocationStore.throttle(numKeys, maxKeysPerSecond, startNs);
+        if (maxKeysPerSecond > 0 && numKeys % 1000 == 0
+            && PrimaryKeyLocationStore.throttle(numKeys, maxKeysPerSecond, startNs, () -> _cancelled)) {
+          break;
         }
       }
     }
@@ -240,8 +239,10 @@ public class DedupKeyStore implements AutoCloseable {
     try (RocksIterator iterator = _store.newIterator(COLUMN_FAMILY)) {
       for (iterator.seekToFirst(); iterator.isValid(); iterator.next()) {
         byte[] value = iterator.value();
-        int segmentId = MetadataCodec.decodeSegmentId(value);
-        if (!boundIds.contains(segmentId)) {
+        // Undecodable values cannot belong to a bound segment, so they are treated as unbound and removed.
+        boolean bound = value != null && value.length >= Integer.BYTES
+            && boundIds.contains(MetadataCodec.decodeSegmentId(value));
+        if (!bound) {
           toDelete.add(iterator.key());
           toDeleteValues.add(value);
           if (toDelete.size() >= DELETE_BATCH_SIZE) {

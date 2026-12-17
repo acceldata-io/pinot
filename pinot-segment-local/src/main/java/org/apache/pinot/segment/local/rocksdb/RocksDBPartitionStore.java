@@ -451,14 +451,6 @@ public class RocksDBPartitionStore implements AutoCloseable {
   public synchronized void destroy() {
     close();
     FileUtils.deleteQuietly(recoveryDir(_dir));
-    // Clean up the parent directory if it is now empty (e.g. the per-table dir).
-    File parent = _dir.getParentFile();
-    if (parent != null) {
-      String[] siblings = parent.list();
-      if (siblings != null && siblings.length == 0) {
-        FileUtils.deleteQuietly(parent);
-      }
-    }
   }
 
   /// Closes the store, frees its native resources and deletes its directory. The checkpoint is kept. Idempotent.

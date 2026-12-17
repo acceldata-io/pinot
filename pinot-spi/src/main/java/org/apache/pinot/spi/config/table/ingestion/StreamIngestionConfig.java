@@ -19,6 +19,7 @@
 package org.apache.pinot.spi.config.table.ingestion;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonPropertyDescription;
@@ -145,11 +146,22 @@ public class StreamIngestionConfig extends BaseJsonConfig {
     _realtimeOffsetAutoResetHandlerClass = realtimeOffsetAutoResetHandlerClass;
   }
 
+  /// Resolves an unset value to {@link Enablement#DEFAULT}. Not serialized; see {@link #getOomProtectionRaw()}.
+  @JsonIgnore
   public Enablement getOomProtection() {
     return _oomProtection == null ? Enablement.DEFAULT : _oomProtection;
   }
 
+  /// The configured value, or {@code null} when it was not set. Serialized as {@code oomProtection} only when set.
+  @JsonProperty("oomProtection")
+  @JsonInclude(JsonInclude.Include.NON_NULL)
+  @Nullable
+  public Enablement getOomProtectionRaw() {
+    return _oomProtection;
+  }
+
+  @JsonProperty("oomProtection")
   public void setOomProtection(@Nullable Enablement oomProtection) {
-    _oomProtection = oomProtection == null ? Enablement.DEFAULT : oomProtection;
+    _oomProtection = oomProtection;
   }
 }

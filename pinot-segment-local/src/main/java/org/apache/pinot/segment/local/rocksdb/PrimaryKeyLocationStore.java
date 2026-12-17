@@ -27,6 +27,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 import org.apache.pinot.segment.spi.IndexSegment;
@@ -121,6 +122,10 @@ public class PrimaryKeyLocationStore implements AutoCloseable {
 
   @Nullable
   private Location decode(byte[] value) {
+    if (value.length < 2 * Integer.BYTES) {
+      _numStaleLocations.incrementAndGet();
+      return null;
+    }
     IndexSegment segment = _segmentRegistry.getSegment(MetadataCodec.decodeSegmentId(value));
     if (segment == null) {
       _numStaleLocations.incrementAndGet();
@@ -308,24 +313,22 @@ public class PrimaryKeyLocationStore implements AutoCloseable {
         byte[] key = iterator.key();
         byte[] value = iterator.value();
         numKeys++;
+        if ((numKeys & 1023) == 0 && _cancelled) {
+          break;
+        }
         Location location = decode(value);
         if (location == null || visitor.visit(key, location)) {
           toDelete.add(key);
           toDeleteValues.add(value);
           if (toDelete.size() >= DELETE_BATCH_SIZE) {
             numDeleted += deleteIfUnchanged(toDelete, toDeleteValues);
-            if (_cancelled) {
-              break;
-            }
           }
         } else {
           referencedIds.add(MetadataCodec.decodeSegmentId(value));
         }
-        if (maxKeysPerSecond > 0 && numKeys % 1000 == 0) {
-          if (_cancelled) {
-            break;
-          }
-          throttle(numKeys, maxKeysPerSecond, startNs);
+        if (maxKeysPerSecond > 0 && numKeys % 1000 == 0
+            && throttle(numKeys, maxKeysPerSecond, startNs, () -> _cancelled)) {
+          break;
         }
       }
     }
@@ -362,16 +365,23 @@ public class PrimaryKeyLocationStore implements AutoCloseable {
     return numDeleted;
   }
 
-  static void throttle(long numKeys, long maxKeysPerSecond, long startNs) {
-    long expectedNs = numKeys * 1_000_000_000L / maxKeysPerSecond;
-    long sleepMs = (expectedNs - (System.nanoTime() - startNs)) / 1_000_000L;
-    if (sleepMs > 0) {
+  /// Sleeps until scanning {@code numKeys} keys at {@code maxKeysPerSecond} is due. The sleep runs in short chunks so
+  /// that a cancelled scan stops promptly. Returns {@code true} when the scan was cancelled.
+  static boolean throttle(long numKeys, long maxKeysPerSecond, long startNs, BooleanSupplier cancelled) {
+    long deadlineNs = startNs + numKeys * 1_000_000_000L / maxKeysPerSecond;
+    while (!cancelled.getAsBoolean()) {
+      long remainingNs = deadlineNs - System.nanoTime();
+      if (remainingNs <= 0) {
+        return false;
+      }
       try {
-        Thread.sleep(sleepMs);
+        Thread.sleep(Math.min(remainingNs / 1_000_000L + 1, 100L));
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
+        return false;
       }
     }
+    return true;
   }
 
   public long getNumPrimaryKeys() {
@@ -408,8 +418,10 @@ public class PrimaryKeyLocationStore implements AutoCloseable {
     try (RocksIterator iterator = _store.newIterator(PRIMARY)) {
       for (iterator.seekToFirst(); iterator.isValid(); iterator.next()) {
         byte[] value = iterator.value();
-        int segmentId = MetadataCodec.decodeSegmentId(value);
-        if (!boundIds.contains(segmentId)) {
+        // Undecodable values cannot belong to a bound segment, so they are treated as unbound and removed.
+        boolean bound = value != null && value.length >= Integer.BYTES
+            && boundIds.contains(MetadataCodec.decodeSegmentId(value));
+        if (!bound) {
           toDelete.add(iterator.key());
           toDeleteValues.add(value);
           if (toDelete.size() >= DELETE_BATCH_SIZE) {

@@ -25,8 +25,11 @@ import java.util.List;
 import java.util.Map;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.data.manager.TableDataManager;
+import org.apache.pinot.segment.local.rocksdb.MetadataCodec;
+import org.apache.pinot.segment.local.rocksdb.PrimaryKeyLocationStore;
 import org.apache.pinot.segment.local.rocksdb.RocksDBMetadataStoreConfig;
 import org.apache.pinot.segment.local.rocksdb.RocksDBRecoveryManifest;
+import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.spi.config.table.HashFunction;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.Schema;
@@ -42,7 +45,8 @@ import static org.testng.Assert.assertTrue;
 
 public class RocksDBRecoveryTest {
   private static final byte[] KEY = "k".getBytes(StandardCharsets.UTF_8);
-  private static final byte[] VALUE = "v".getBytes(StandardCharsets.UTF_8);
+  // A real encoded value pointing at the manifest segment id 1.
+  private static final byte[] VALUE = MetadataCodec.encodeUpsertValue(1, 0, 4.5);
 
   @Test
   public void testRestartReopensTheCheckpointWhenSegmentsMatch()
@@ -78,6 +82,56 @@ public class RocksDBRecoveryTest {
         assertNull(mismatched._store.getPartitionStore().get(0, KEY));
       } finally {
         close(mismatched);
+      }
+    } finally {
+      FileUtils.deleteDirectory(tempDir);
+    }
+  }
+
+  /**
+   * Regression test for the consuming-segment id reuse bug: a checkpoint written while a consuming segment held keys
+   * leaves keys whose segment id is not in the manifest. Recovery must drop those keys and hand out new ids above the
+   * manifest high-water mark, so the re-created consuming segment's id is never shared with a stale key.
+   */
+  @Test
+  public void testRecoveryPurgesUnboundKeysAndReservesNextId()
+      throws Exception {
+    File tempDir = Files.createTempDirectory("rocksdb-recovery-id-reuse").toFile();
+    try {
+      UpsertContext context = context(tempDir);
+      RocksDBMetadataStoreConfig config = RocksDBMetadataStoreConfig.from(null,
+          Map.of("rocksdb.dataDir", new File(tempDir, "data").getAbsolutePath()));
+      RocksDBPartitionUpsertMetadataManager manager =
+          new RocksDBPartitionUpsertMetadataManager("t_REALTIME", 0, context, config);
+      byte[] boundKey = "bound".getBytes(StandardCharsets.UTF_8);
+      byte[] consumingKey = "consuming".getBytes(StandardCharsets.UTF_8);
+      byte[] malformedKey = "malformed".getBytes(StandardCharsets.UTF_8);
+      byte[] boundValue = MetadataCodec.encodeUpsertValue(1, 0, 1L);
+      manager._store.getPartitionStore().put(0, boundKey, boundValue);
+      // Id 7 was handed to the consuming segment when the checkpoint was taken; the manifest only lists segment id 1.
+      manager._store.getPartitionStore().put(0, consumingKey, MetadataCodec.encodeUpsertValue(7, 0, 2L));
+      manager._store.getPartitionStore().put(0, malformedKey, new byte[]{1});
+      manager._store.putPrevious(consumingKey, new PrimaryKeyLocationStore.Location(mock(IndexSegment.class), 0, 2L));
+      manager._store.getPartitionStore().checkpoint(new RocksDBRecoveryManifest(manager.recoveryFingerprint(), 4.5, 2,
+          7, Map.of("seg", new RocksDBRecoveryManifest.Segment(5L, 1, 1))));
+      close(manager);
+
+      RocksDBPartitionUpsertMetadataManager restarted =
+          new RocksDBPartitionUpsertMetadataManager("t_REALTIME", 0, context, config);
+      try {
+        assertTrue(restarted.tryRecover(Map.of("seg", 5L)));
+        assertEquals(restarted._store.getPartitionStore().get(0, boundKey), boundValue);
+        assertNull(restarted._store.getPartitionStore().get(0, consumingKey));
+        assertNull(restarted._store.getPartitionStore().get(0, malformedKey));
+        assertEquals(restarted._store.getNumPrimaryKeys(), 1);
+        assertEquals(restarted._store.getNumPreviousKeys(), 0);
+        // New ids start above the checkpoint's high-water mark, so the re-created consuming segment never gets id 7.
+        assertEquals(restarted._store.getSegmentRegistry().getNextId(), 7);
+        IndexSegment newSegment = mock(IndexSegment.class);
+        assertEquals(restarted._store.getSegmentRegistry().getOrAssignId(newSegment), 7);
+        assertEquals(restarted._store.getSegmentRegistry().getNextId(), 8);
+      } finally {
+        close(restarted);
       }
     } finally {
       FileUtils.deleteDirectory(tempDir);
