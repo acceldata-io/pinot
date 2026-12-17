@@ -108,6 +108,10 @@ final class EmbeddedLdap implements AutoCloseable {
   /// Access rule of many directories: a user bound as an entry under ou=people may read only that entry (searches of
   /// any other base answer "no such object", as OpenLDAP does for a base the connection may not read). Off by default.
   volatile boolean _usersReadOnlySelf;
+  /// Access rule of other directories: a user bound as an entry under ou=people may not read the groups, and a search
+  /// of ou=groups answers no entries (not an error), as a directory does for entries the connection may not read. Off
+  /// by default.
+  volatile boolean _usersSeeNoGroups;
   /// Delay of every bind, so that parallel sign-ins overlap (0 = none).
   volatile long _bindDelayMs;
   /// The answer to "Who am I?": `dn` (the bound DN, as OpenLDAP answers), `account` (`u:EXAMPLE\<sAMAccountName>`,
@@ -195,6 +199,13 @@ final class EmbeddedLdap implements AutoCloseable {
         if (_usersReadOnlySelf && bound != null && bound.endsWith(",ou=people," + BASE.toLowerCase(Locale.ROOT))
             && !(search.getScope() == SearchScope.BASE && bound.equalsIgnoreCase(search.getBaseDN()))) {
           throw new LDAPException(ResultCode.NO_SUCH_OBJECT, "no such object");
+        }
+        if (_usersSeeNoGroups && bound != null && bound.endsWith(",ou=people," + BASE.toLowerCase(Locale.ROOT))
+            && search.getBaseDN().toLowerCase(Locale.ROOT).endsWith("ou=groups," + BASE.toLowerCase(Locale.ROOT))) {
+          SearchRequest hidden = search.duplicate();
+          hidden.setFilter(Filter.createEqualityFilter("cn", "\u0000none"));
+          request.setRequest(hidden);
+          return;
         }
         if (_sendReferences && BASE.equalsIgnoreCase(search.getBaseDN())) {
           // As Active Directory does for its other partitions on a search from the domain root

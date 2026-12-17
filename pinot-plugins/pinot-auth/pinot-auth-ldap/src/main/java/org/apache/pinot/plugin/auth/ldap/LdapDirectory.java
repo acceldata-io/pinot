@@ -90,7 +90,9 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 ///   one account (`bob@corp.example.com` as the `userPrincipalName` of the account `alice`) could sign in as the
 ///   entry the filter finds for `bob`.
 ///
-/// User name and groups (looked up with the bind account's connection in search mode, the user's own in direct mode):
+/// User name and groups (looked up with the bind account's connection in search mode; in direct mode the user's entry
+/// is read with the user's own connection, the groups with the bind account when `bind.dn` and `bind.password.alias`
+/// are set, else also with the user's own connection):
 /// - `user.name.attribute` (default `uid`; `sAMAccountName` for Active Directory): the Pinot user name, lower-cased
 ///   unless `user.name.lowercase=false`, so it equals the name Ranger UserSync creates; the login name when the entry
 ///   has no such attribute.
@@ -101,6 +103,11 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 ///   (the server resolves the chain); elsewhere `group.nested=true` searches again with each group's DN as `{1}`, up
 ///   to `group.nested.depth` (default 5) levels. Group names are lower-cased unless `group.name.lowercase=false`.
 /// - A failed group lookup refuses the sign-in: a principal without its groups could escape a deny rule of a group.
+///   Directories that let users read their own entry but not the groups answer a group search with the user's
+///   connection with no entries, not an error. So in direct mode without a bind account and with `group.mode=search`
+///   the user's `memberOf` (`group.memberof.attribute`) is read too, and a search that finds no group although
+///   `memberOf` lists one under `group.search.base` refuses the sign-in. Where users may not read the groups (or
+///   their own `memberOf`), set a bind account for direct mode with groups.
 ///
 /// Referrals: `referral` = `ignore` (default) keeps the entries of the server asked and drops search references (Active
 /// Directory returns them for its other partitions on a search from the domain root); `follow` chases them (the
@@ -196,6 +203,8 @@ final class LdapDirectory {
   private final boolean _groupNested;
   private final int _groupNestedDepth;
   private final boolean _groupNameLowercase;
+  /// Direct mode with a bind account: the groups are looked up with the bind account, not the user's connection
+  private final boolean _groupsByBindAccount;
 
   LdapDirectory(PinotConfiguration config, SecretResolver secrets) {
     _secrets = secrets;
@@ -222,11 +231,6 @@ final class LdapDirectory {
     if (_groupMode == GroupMode.SEARCH && _groupSearchBase == null) {
       throw new IllegalArgumentException("LDAP: group.mode=search needs group.search.base");
     }
-    _returnedAttributes = _groupMode == GroupMode.MEMBEROF ? new String[]{_userNameAttribute, _memberOfAttribute}
-        : new String[]{_userNameAttribute};
-    _principalNameAttributes = Arrays.copyOf(_returnedAttributes, _returnedAttributes.length + 2);
-    _principalNameAttributes[_returnedAttributes.length] = USER_PRINCIPAL_NAME;
-    _principalNameAttributes[_returnedAttributes.length + 1] = ACCOUNT_NAME;
     _urls = new ArrayList<>();
     for (String url : config.getProperty("urls", "").split(",")) {
       if (!url.trim().isEmpty()) {
@@ -289,7 +293,9 @@ final class LdapDirectory {
         throw new IllegalArgumentException("LDAP: bind.mode=search needs bind.dn, bind.password.alias and "
             + "user.search.base");
       }
-      _secrets.resolve(_bindPasswordAlias);  // fail at start, not at the first sign-in
+    } else if ((_bindDn == null) != (_bindPasswordAlias == null)) {
+      throw new IllegalArgumentException("LDAP: set bind.dn and bind.password.alias together (with bind.mode=direct "
+          + "they name the account that looks up the groups)");
     } else if (_userDnPattern == null || !_userDnPattern.contains("{0}")) {
       throw new IllegalArgumentException("LDAP: bind.mode=direct needs user.dn.pattern with {0}");
     } else if (!_userDnPattern.contains("=") && _userSearchBase == null) {
@@ -297,6 +303,18 @@ final class LdapDirectory {
           + "' is a principal name, not a DN: set user.search.base (and user.search.filter, e.g. "
           + "(sAMAccountName={0})) to read the user's entry");
     }
+    if (_bindPasswordAlias != null) {
+      _secrets.resolve(_bindPasswordAlias);  // fail at start, not at the first sign-in
+    }
+    _groupsByBindAccount = _bindMode == BindMode.DIRECT && _bindDn != null && _groupMode != GroupMode.NONE;
+    // Direct mode searching the groups with the user's own connection also reads memberOf, to notice a group search
+    // the user may not read (see #checkGroupSearch)
+    _returnedAttributes = _groupMode == GroupMode.MEMBEROF
+        || (_bindMode == BindMode.DIRECT && _groupMode == GroupMode.SEARCH && !_groupsByBindAccount)
+        ? new String[]{_userNameAttribute, _memberOfAttribute} : new String[]{_userNameAttribute};
+    _principalNameAttributes = Arrays.copyOf(_returnedAttributes, _returnedAttributes.length + 2);
+    _principalNameAttributes[_returnedAttributes.length] = USER_PRINCIPAL_NAME;
+    _principalNameAttributes[_returnedAttributes.length + 1] = ACCOUNT_NAME;
     checkDn("bind.dn", _bindDn);
     checkDn("user.search.base", _userSearchBase);
     checkDn("group.search.base", _groupSearchBase);
@@ -320,11 +338,11 @@ final class LdapDirectory {
       throw new InvalidCredentialsException("empty password");
     }
     if (_bindMode == BindMode.SEARCH) {
-      LdapContext service = open(_bindDn, secret(_bindPasswordAlias), true);
+      LdapContext service = openBindAccount();
       try {
         Entry entry = findUser(service, login, _returnedAttributes);
         close(open(entry._dn, password, false));
-        return user(service, entry, login);
+        return user(service, entry, login, false);
       } finally {
         close(service);
       }
@@ -333,8 +351,8 @@ final class LdapDirectory {
     String bindName = LdapEscaping.format(_userDnPattern,
         _userDnPattern.contains("=") ? LdapEscaping.dnValue(login) : login, null);
     LdapContext context = open(bindName, password, false);
+    Entry entry;
     try {
-      Entry entry;
       if (!_userDnPattern.contains("=")) {
         // A principal name is not a DN: the entry is found by search, and must be the account the password was
         // checked for. Nothing else ties the two: on Active Directory, 'bob@corp' binds as the account whose
@@ -350,14 +368,37 @@ final class LdapDirectory {
           throw unavailable("reading the user's entry", e);
         }
       }
-      return user(context, entry, login);
+      if (!_groupsByBindAccount) {
+        return user(context, entry, login, false);
+      }
     } finally {
       close(context);
     }
+    // Directories often let users read their own entry but not the groups, and then answer a group search with the
+    // user's connection with no entries instead of an error: the bind account looks the groups up, as in search mode
+    LdapContext service = openBindAccount();
+    try {
+      return user(service, entry, login, true);
+    } finally {
+      close(service);
+    }
   }
 
-  /// The Pinot user name and the groups of an entry, read with the given connection.
-  private User user(LdapContext context, Entry entry, String login)
+  /// A connection bound as the bind account. A refused bind-account password is a configuration problem, not the
+  /// user's: it is reported as an unavailable directory, never as a wrong password of the user.
+  private LdapContext openBindAccount()
+      throws DirectoryUnavailableException {
+    try {
+      return open(_bindDn, secret(_bindPasswordAlias), true);
+    } catch (InvalidCredentialsException e) {
+      throw new DirectoryUnavailableException("LDAP directory unavailable (the directory refused the password of "
+          + "bind.dn '" + _bindDn + "': check bind.password.alias)", null);
+    }
+  }
+
+  /// The Pinot user name and the groups of an entry, the groups read with the given connection. `readMemberOf`: the
+  /// entry was read with another connection; its `memberOf` is read again with this one.
+  private User user(LdapContext context, Entry entry, String login, boolean readMemberOf)
       throws DirectoryUnavailableException {
     String name = login;
     try {
@@ -374,20 +415,57 @@ final class LdapDirectory {
     Set<String> groups = new LinkedHashSet<>();
     try {
       if (_groupMode == GroupMode.MEMBEROF) {
-        Attribute memberOf = entry._attributes.get(_memberOfAttribute);
-        if (memberOf != null) {
-          NamingEnumeration<?> values = memberOf.getAll();
-          while (values.hasMore()) {
-            groups.add(groupName(rdnValue(values.next().toString())));
-          }
+        Attributes attributes = readMemberOf
+            ? context.getAttributes(new LdapName(entry._dn), new String[]{_memberOfAttribute}) : entry._attributes;
+        for (String group : values(attributes.get(_memberOfAttribute))) {
+          groups.add(groupName(rdnValue(group)));
         }
       } else if (_groupMode == GroupMode.SEARCH) {
         searchGroups(context, name, entry._dn, groups);
+        if (_bindMode == BindMode.DIRECT && !_groupsByBindAccount) {
+          checkGroupSearch(entry, groups);
+        }
       }
     } catch (NamingException e) {
       throw unavailable("looking up the user's groups", e);
     }
     return new User(entry._dn, name, Collections.unmodifiableSet(groups));
+  }
+
+  /// Refuses a direct-mode sign-in whose group search, run with the user's own connection, found no group although the
+  /// user's entry lists groups under `group.search.base` in `memberOf`. Directories that let users read their own
+  /// entry but not the groups answer such a search with no entries instead of an error; signing in without the groups
+  /// would let the user escape the deny rules of those groups.
+  private void checkGroupSearch(Entry entry, Set<String> found)
+      throws NamingException, DirectoryUnavailableException {
+    if (!found.isEmpty()) {
+      return;
+    }
+    LdapName base = new LdapName(_groupSearchBase);
+    int listed = 0;
+    for (String group : values(entry._attributes.get(_memberOfAttribute))) {
+      if (new LdapName(group).startsWith(base)) {
+        listed++;
+      }
+    }
+    if (listed > 0) {
+      throw new DirectoryUnavailableException("LDAP group lookup inconsistent: the user's entry (" + entry._dn
+          + ") lists " + listed + " group(s) under group.search.base in " + _memberOfAttribute + ", but the group "
+          + "search with the user's own connection found none, probably because users may not read the groups; set "
+          + "bind.dn and bind.password.alias to look the groups up with the bind account", null);
+    }
+  }
+
+  private static List<String> values(@Nullable Attribute attribute)
+      throws NamingException {
+    List<String> values = new ArrayList<>();
+    if (attribute != null) {
+      NamingEnumeration<?> all = attribute.getAll();
+      while (all.hasMore()) {
+        values.add(all.next().toString());
+      }
+    }
+    return values;
   }
 
   /// Groups whose filter matches the user (and, with `group.nested`, the groups of those groups).
