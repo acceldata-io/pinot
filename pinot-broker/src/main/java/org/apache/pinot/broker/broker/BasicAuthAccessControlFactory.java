@@ -157,6 +157,12 @@ public class BasicAuthAccessControlFactory extends AccessControlFactory {
       return tableRowColAccessResult;
     }
 
+    /// Each configured principal has its own name and password, so the name identifies the authenticated principal.
+    @Override
+    public String getPrincipalName(RequesterIdentity requesterIdentity) {
+      return getPrincipalOpt(requesterIdentity).orElseThrow(() -> new NotAuthorizedException("Basic")).getName();
+    }
+
     private Optional<BasicAuthPrincipal> getPrincipalOpt(RequesterIdentity requesterIdentity) {
       Collection<String> tokens = extractAuthorizationTokens(requesterIdentity);
       if (tokens.isEmpty()) {
