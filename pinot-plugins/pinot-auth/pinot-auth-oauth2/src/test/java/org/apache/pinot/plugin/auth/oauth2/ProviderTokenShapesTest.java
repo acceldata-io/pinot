@@ -196,6 +196,30 @@ public class ProviderTokenShapesTest {
     assertEquals(jwt.validate(_idp.sign(google.issuer(GOOGLE_ISSUER).build())).getUser(), "alice@example.com");
   }
 
+  /// A required claim that is an array (e.g. `amr`) must contain the value; it is not compared as "[pwd, mfa]".
+  /// Scalars are compared as before; objects, empty arrays and arrays without the value are refused.
+  @Test
+  public void testRequiredClaimInAnArray()
+      throws Exception {
+    Map<String, Object> config = new HashMap<>();
+    config.put("issuer", _idp._issuer);
+    config.put("jwks.url", _idp.jwksUrl());
+    config.put("allow.insecure", "true");
+    config.put("audiences", "pinot");
+    config.put("required.claims", "amr=mfa,email_verified=true");
+    OAuth2Authenticator authenticator = authenticator(config);
+    JWTClaimsSet.Builder claims = _idp.claims("pinot").claim("email_verified", true);
+    assertEquals(auth(authenticator, _idp.sign(claims.claim("amr", List.of("pwd", "mfa")).build())).getUser(),
+        "alice");
+    assertEquals(auth(authenticator, _idp.sign(claims.claim("amr", "mfa").build())).getUser(), "alice");
+    for (Object refused : List.of(List.of("pwd"), List.of(), Map.of("mfa", true), "[pwd, mfa]")) {
+      AuthenticationException e = expectThrows(AuthenticationException.class,
+          () -> auth(authenticator, _idp.sign(claims.claim("amr", refused).build())));
+      assertTrue(e.getMessage().contains("required value"), e.getMessage());
+    }
+    authenticator.close();
+  }
+
   /// Uses Google's live discovery document and keys; skipped without internet access.
   @Test
   public void testLiveGoogleDiscoveryAndKeys()

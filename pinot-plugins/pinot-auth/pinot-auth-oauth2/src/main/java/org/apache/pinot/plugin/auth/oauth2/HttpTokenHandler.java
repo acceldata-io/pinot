@@ -84,8 +84,8 @@ import org.slf4j.LoggerFactory;
 ///   (default `400,401,403`): the provider rejects the token; anything else, a timeout or a connection failure: the
 ///   provider is unavailable and the request is refused
 /// - `success.condition`: `<JsonPath>` (must be `true`), `<JsonPath> == <value>` or `<JsonPath> != <value>` (value
-///   bare or quoted); false rejects the token, and so does a path missing from the answer, for either operator. An
-///   invalid condition refuses the start
+///   bare or quoted; an array equals the value when it contains it); false rejects the token, and so does a path
+///   missing from the answer, for either operator. An invalid condition refuses the start
 /// - `map.user` (JsonPath, required), `map.groups`, `map.scopes` (arrays, or strings split by `map.groups.split` /
 ///   `map.scopes.split`, default commas and spaces), `map.expiresAt` with `map.expiresAt.format` `epochSeconds`
 ///   (default), `epochMillis`, `iso8601` or `ttlSeconds`, `map.attribute.<name>`
@@ -327,7 +327,13 @@ final class HttpTokenHandler implements OAuthTokenHandler {
       if (_operator == null) {
         return Boolean.TRUE.equals(actual) || "true".equals(actual);
       }
-      return _operator.equals("==") == String.valueOf(actual).equals(_value);
+      // An object, a nested array or an array holding one cannot be compared with the value: never met, for either
+      // operator, like a missing field (otherwise `!=` would hold for {"status":{"code":"revoked"}})
+      if (!JwtTokenHandler.isComparable(actual)) {
+        return false;
+      }
+      // An array (a list field, or the matches of a filter) is equal to the value when it contains it
+      return _operator.equals("==") == JwtTokenHandler.hasValue(actual, _value);
     }
   }
 
