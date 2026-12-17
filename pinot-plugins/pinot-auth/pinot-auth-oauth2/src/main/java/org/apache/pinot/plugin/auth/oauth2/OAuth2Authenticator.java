@@ -189,6 +189,7 @@ public class OAuth2Authenticator implements PinotAuthenticator {
     OAuthTokenHandler handler;
     ClassLoader classLoader = getClass().getClassLoader();
     String issuer;
+    Set<String> issuerAliases = Collections.emptySet();
     long defaultCacheSeconds = 0;
     boolean cacheDisabled = false;
     boolean inline = false;
@@ -198,9 +199,11 @@ public class OAuth2Authenticator implements PinotAuthenticator {
         PinotConfiguration jwtConfig =
             GoogleHandlerPreset.TYPE.equals(type) ? GoogleHandlerPreset.toJwtConfig(handlerConfig) : handlerConfig;
         JwtTokenHandler jwt = new JwtTokenHandler();
-        jwt.init(new SimpleHandlerContext(name, jwtConfig, secretResolver));
+        jwt.init(new SimpleHandlerContext(name, jwtConfig, secretResolver),
+            GoogleHandlerPreset.TYPE.equals(type) ? GoogleHandlerPreset.ISSUER_ALIASES : Collections.emptySet());
         handler = jwt;
         issuer = jwt.getIssuer();
+        issuerAliases = jwt.getIssuers();
         // Local signature check: cache accepted tokens (until min(ttl, exp)) and run it on the caller's thread
         defaultCacheSeconds = 60;
         inline = true;
@@ -257,8 +260,13 @@ public class OAuth2Authenticator implements PinotAuthenticator {
     _mappers.put(guarded, new IdentityMapper(name, handlerConfig));
     boolean hasIssuer = issuer != null && !issuer.trim().isEmpty();
     if (hasIssuer) {
-      if (_handlersByIssuer.putIfAbsent(issuer.trim(), guarded) != null) {
-        throw new IllegalArgumentException("Two handlers claim issuer '" + issuer.trim() + "'");
+      Set<String> issuers = new LinkedHashSet<>();
+      issuers.add(issuer.trim());
+      issuers.addAll(issuerAliases);
+      for (String accepted : issuers) {
+        if (_handlersByIssuer.putIfAbsent(accepted, guarded) != null) {
+          throw new IllegalArgumentException("Two handlers claim issuer '" + accepted + "'");
+        }
       }
     }
     // Opaque tokens carry no issuer, so a handler that checks them with the provider (introspection, http) also takes
