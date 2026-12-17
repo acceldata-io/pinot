@@ -534,9 +534,8 @@ public class SegmentPushUtils implements Serializable {
 
   /// Sends one request with the given headers. When the job's `authConfig` renews credentials (e.g. OAuth 2.0
   /// tokens), the request carries the job's current credential, so that a long push keeps working after the first
-  /// credential expired; and when the controller answers 401 (e.g. the token was revoked before its expiry) and the
-  /// provider can renew it, the rejected credential is dropped and the request is sent once more with a new one.
-  /// Jobs without an `authConfig` send the given headers, once.
+  /// credential expired; and a 401 is answered with one renewal and one more request (see
+  /// [ControllerCredentialRenewal]). Jobs without an `authConfig` send the given headers, once.
   private static SimpleHttpResponse sendWithCredentialRenewal(SegmentGenerationJobSpec spec, List<Header> headers,
       ControllerRequest request)
       throws IOException, HttpErrorStatusException {
@@ -545,15 +544,8 @@ public class SegmentPushUtils implements Serializable {
       return request.send(headers);
     }
     AuthProvider authProvider = AuthProviderUtils.makeAuthProvider(spec);
-    try {
-      return request.send(withCredential(headers, authProvider));
-    } catch (HttpErrorStatusException e) {
-      if (!AuthProviderUtils.onUnauthorized(authProvider, e)) {
-        throw e;
-      }
-      LOGGER.warn("Controller rejected the job's credential (401), retrying once with a renewed credential");
-      return request.send(withCredential(headers, authProvider));
-    }
+    return ControllerCredentialRenewal.send(authProvider,
+        () -> request.send(withCredential(headers, authProvider)));
   }
 
   /// The given headers, with the provider's credential in place of any credential header among them.

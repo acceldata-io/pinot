@@ -69,6 +69,7 @@ import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.StringUtil;
 import org.apache.pinot.spi.utils.builder.ControllerRequestURLBuilder;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
+import org.apache.pinot.spi.utils.retry.RetriableOperationException;
 import org.apache.pinot.spi.utils.retry.RetryPolicies;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -910,6 +911,8 @@ public class FileUploadDownloadClient implements AutoCloseable {
    * @param excludeOverlapping whether to exclude the segments overlapping with the timestamps, false by default
    * @param authProvider the {@link AuthProvider}
    * @return a map from a given tableType to a list of segment names
+   * @throws HttpErrorStatusException with status 401 when the controller refuses the credentials; not retried, so
+   *     that the caller can renew them
    * @throws Exception when failed to get segments from the controller
    */
   public Map<String, List<String>> getSegments(URI controllerBaseUri, String rawTableName,
@@ -933,27 +936,37 @@ public class FileUploadDownloadClient implements AutoCloseable {
       ClassicRequestBuilder requestBuilder = ClassicRequestBuilder.get(uri).setVersion(HttpVersion.HTTP_1_1);
       AuthProviderUtils.toRequestHeaders(authProvider).forEach(requestBuilder::addHeader);
 
-      RetryPolicies.exponentialBackoffRetryPolicy(5, 10_000L, 2.0).attempt(() -> {
-        try {
-          SimpleHttpResponse response = HttpClient.wrapAndThrowHttpException(
-              _httpClient.sendRequest(requestBuilder.build(), HttpClient.DEFAULT_SOCKET_TIMEOUT_MS));
-          LOGGER.info("Response {}: {} received for GET request to URI: {}", response.getStatusCode(),
-              response.getResponse(), uri);
-          tableTypeToSegments.put(tableTypeToFilter,
-              getSegmentNamesFromResponse(tableTypeToFilter, response.getResponse()));
-          return true;
-        } catch (SocketTimeoutException se) {
-          // In case of the timeout, we should re-try.
-          return false;
-        } catch (HttpErrorStatusException e) {
-          if (e.getStatusCode() < 500) {
+      try {
+        RetryPolicies.exponentialBackoffRetryPolicy(5, 10_000L, 2.0).attempt(() -> {
+          try {
+            SimpleHttpResponse response = HttpClient.wrapAndThrowHttpException(
+                _httpClient.sendRequest(requestBuilder.build(), HttpClient.DEFAULT_SOCKET_TIMEOUT_MS));
+            LOGGER.info("Response {}: {} received for GET request to URI: {}", response.getStatusCode(),
+                response.getResponse(), uri);
+            tableTypeToSegments.put(tableTypeToFilter,
+                getSegmentNamesFromResponse(tableTypeToFilter, response.getResponse()));
+            return true;
+          } catch (SocketTimeoutException se) {
+            // In case of the timeout, we should re-try.
+            return false;
+          } catch (HttpErrorStatusException e) {
+            if (e.getStatusCode() == Response.Status.UNAUTHORIZED.getStatusCode()) {
+              // The credentials were refused: retrying with the same ones cannot succeed, and the caller needs the
+              // 401 to renew them
+              throw e;
+            }
             if (e.getStatusCode() == Response.Status.NOT_FOUND.getStatusCode()) {
               LOGGER.error("Segments not found for table {} when sending request uri: {}", rawTableName, uri);
             }
+            return false;
           }
-          return false;
+        });
+      } catch (RetriableOperationException e) {
+        if (e.getCause() instanceof HttpErrorStatusException) {
+          throw (HttpErrorStatusException) e.getCause();
         }
-      });
+        throw e;
+      }
     }
     return tableTypeToSegments;
   }
