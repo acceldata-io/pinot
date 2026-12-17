@@ -40,52 +40,91 @@ final class RequestTemplate {
   }
 
   private static final Pattern PLACEHOLDER = Pattern.compile("\\$\\{([^}]+)}");
+  static final String SECRET_PREFIX = "secret:";
 
-  private final String _template;
   private final Encoding _encoding;
+  /// The template parsed once: literal text as [String], placeholders as [Placeholder] holding the normalised key
+  /// that both the start-up secret resolution and the rendering use.
+  private final List<Object> _parts = new ArrayList<>();
 
-  /// @param allowed placeholder names that may appear; names starting with `secret:` are always allowed
-  /// @throws IllegalArgumentException for an unknown placeholder
+  /// A `${...}` placeholder, by its normalised key: the trimmed name, or `secret:<trimmed alias>`.
+  private static final class Placeholder {
+    final String _key;
+
+    Placeholder(String key) {
+      _key = key;
+    }
+  }
+
+  /// @param allowed placeholder names that may appear; `${secret:<alias>}` is always allowed
+  /// @throws IllegalArgumentException for an unknown placeholder or a secret placeholder without an alias
   RequestTemplate(String template, Encoding encoding, Set<String> allowed, String what) {
-    _template = template;
     _encoding = encoding;
-    for (String name : placeholders(template)) {
-      if (!name.startsWith("secret:") && !allowed.contains(name)) {
-        throw new IllegalArgumentException(what + ": unknown placeholder ${" + name + "}; allowed: " + allowed
-            + " and ${secret:<alias>}");
-      }
-    }
-  }
-
-  static Set<String> placeholders(String template) {
-    Set<String> names = new LinkedHashSet<>();
     Matcher matcher = PLACEHOLDER.matcher(template);
+    int last = 0;
     while (matcher.find()) {
-      names.add(matcher.group(1).trim());
+      if (matcher.start() > last) {
+        _parts.add(template.substring(last, matcher.start()));
+      }
+      _parts.add(new Placeholder(key(matcher.group(1), allowed, what)));
+      last = matcher.end();
     }
-    return names;
+    if (last < template.length()) {
+      _parts.add(template.substring(last));
+    }
   }
 
-  /// Aliases of the `${secret:<alias>}` placeholders, so they can be resolved once at start.
+  /// The normalised key of a placeholder: `secret:<alias>` with the alias trimmed (so `${secret: a}` and
+  /// `${secret:a}` name the same secret), or the trimmed name, which must be allowed.
+  private static String key(String placeholder, Set<String> allowed, String what) {
+    String name = placeholder.trim();
+    if (name.startsWith(SECRET_PREFIX)) {
+      String alias = name.substring(SECRET_PREFIX.length()).trim();
+      if (alias.isEmpty()) {
+        throw new IllegalArgumentException(what + ": placeholder ${" + name + "} names no secret alias");
+      }
+      return secretKey(alias);
+    }
+    if (!allowed.contains(name)) {
+      throw new IllegalArgumentException(what + ": unknown placeholder ${" + name + "}; allowed: " + allowed
+          + " and ${secret:<alias>}");
+    }
+    return name;
+  }
+
+  /// The key under which [#render] looks up the value of `${secret:<alias>}`.
+  static String secretKey(String alias) {
+    return SECRET_PREFIX + alias;
+  }
+
+  /// Aliases of the `${secret:<alias>}` placeholders (trimmed), so they can be resolved once at start; put each
+  /// resolved value under [#secretKey].
   List<String> secretAliases() {
-    List<String> aliases = new ArrayList<>();
-    for (String name : placeholders(_template)) {
-      if (name.startsWith("secret:")) {
-        aliases.add(name.substring("secret:".length()).trim());
+    Set<String> aliases = new LinkedHashSet<>();
+    for (Object part : _parts) {
+      if (part instanceof Placeholder && ((Placeholder) part)._key.startsWith(SECRET_PREFIX)) {
+        aliases.add(((Placeholder) part)._key.substring(SECRET_PREFIX.length()));
       }
     }
-    return aliases;
+    return new ArrayList<>(aliases);
   }
 
-  /// @param values placeholder values; `secret:<alias>` entries included
+  /// @param values placeholder values by normalised key; [#secretKey] entries included
+  /// @throws IllegalStateException if a placeholder has no value: a request is never sent with a value left out
   String render(Map<String, String> values) {
-    Matcher matcher = PLACEHOLDER.matcher(_template);
     StringBuilder sb = new StringBuilder();
-    while (matcher.find()) {
-      String value = values.get(matcher.group(1).trim());
-      matcher.appendReplacement(sb, Matcher.quoteReplacement(encode(value == null ? "" : value)));
+    for (Object part : _parts) {
+      if (part instanceof Placeholder) {
+        String key = ((Placeholder) part)._key;
+        String value = values.get(key);
+        if (value == null) {
+          throw new IllegalStateException("No value for placeholder ${" + key + "}");
+        }
+        sb.append(encode(value));
+      } else {
+        sb.append((String) part);
+      }
     }
-    matcher.appendTail(sb);
     return sb.toString();
   }
 

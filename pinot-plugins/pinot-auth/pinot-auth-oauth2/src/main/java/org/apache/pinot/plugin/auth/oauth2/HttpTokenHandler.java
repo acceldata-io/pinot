@@ -415,7 +415,7 @@ final class HttpTokenHandler implements OAuthTokenHandler {
       aliases.addAll(_enrich.secretAliases());
     }
     for (String alias : aliases) {
-      _secrets.put("secret:" + alias, new String(context.getSecretResolver().resolve(alias)));
+      _secrets.put(RequestTemplate.secretKey(alias), new String(context.getSecretResolver().resolve(alias)));
     }
     _successStatus = statuses(config.getProperty("success.status", "200"));
     _rejectStatus = statuses(config.getProperty("reject.status", "400,401,403"));

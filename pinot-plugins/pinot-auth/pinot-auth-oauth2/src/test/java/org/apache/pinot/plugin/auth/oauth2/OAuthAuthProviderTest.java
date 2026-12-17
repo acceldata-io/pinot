@@ -485,7 +485,8 @@ public class OAuthAuthProviderTest {
     config.put("pinot.server.segment.uploader.auth.client.id", "pinot-service");
     config.put("pinot.server.segment.uploader.auth.api.key", "k3y");
     config.put("pinot.server.segment.uploader.auth.request.url", _base + "/custom/token");
-    config.put("pinot.server.segment.uploader.auth.request.header.key", "X-Api-Key: ${secret:api.key}");
+    // Spaces around the alias name the same secret (resolved at start and rendered into the request)
+    config.put("pinot.server.segment.uploader.auth.request.header.key", "X-Api-Key: ${secret: api.key }");
     config.put("pinot.server.segment.uploader.auth.request.body", "{\"clientId\":\"${client.id}\"}");
     config.put("pinot.server.segment.uploader.auth.map.token", "$.data.jwt");
     config.put("pinot.server.segment.uploader.auth.map.expiresIn", "$.data.ttl");
