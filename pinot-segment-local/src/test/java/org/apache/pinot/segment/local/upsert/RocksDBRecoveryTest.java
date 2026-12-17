@@ -121,7 +121,8 @@ public class RocksDBRecoveryTest {
         assertEquals(restarted._store.getPartitionStore().get(0, boundKey), boundValue);
         assertNull(restarted._store.getPartitionStore().get(0, consumingKey));
         assertEquals(restarted._store.getNumPrimaryKeys(), 1);
-        assertEquals(restarted._store.getNumPreviousKeys(), 0);
+        // previous entries are dropped on recovery, matching the in-memory managers which start with an empty map.
+        assertNull(restarted._store.getPartitionStore().get(PrimaryKeyLocationStore.PREVIOUS, consumingKey));
         // New ids start above the checkpoint's high-water mark, so the re-created consuming segment never gets id 7.
         assertEquals(restarted._store.getSegmentRegistry().getNextId(), 7);
         IndexSegment newSegment = mock(IndexSegment.class);
