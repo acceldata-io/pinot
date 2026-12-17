@@ -20,18 +20,22 @@ package org.apache.pinot.plugin.auth.oauth2;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 import org.apache.pinot.spi.env.PinotConfiguration;
 
 
 /// `type=google`: Google ID tokens (for example from Google Sign-In or a service account) through the jwt handler with
 /// Google's fixed settings. Settings: `client.ids` (required, comma-separated OAuth client ids = accepted audiences),
 /// `hosted.domain` (optional Google Workspace domain, checked against `hd`), `user.claim` (default `email`), `jwks.url`
-/// (default Google's; must be https unless `allow.insecure=true`, for tests only). Google
+/// (default Google's; must be https unless `allow.insecure=true`, for tests only). Google ID tokens carry either
+/// `https://accounts.google.com` or `accounts.google.com` as `iss` (Google documents both); both are accepted. Google
 /// access tokens (`ya29.`) are opaque and need Google's token-info endpoint, not this preset. Like every `jwt` handler,
 /// accepted tokens are cached for `cache.ttl.seconds` (default 60, never beyond the token's expiry; `0` turns it off).
 final class GoogleHandlerPreset {
   static final String TYPE = "google";
   static final String ISSUER = "https://accounts.google.com";
+  /// The other `iss` value of Google ID tokens, without the scheme.
+  static final Set<String> ISSUER_ALIASES = Set.of("accounts.google.com");
   static final String JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs";
 
   private GoogleHandlerPreset() {

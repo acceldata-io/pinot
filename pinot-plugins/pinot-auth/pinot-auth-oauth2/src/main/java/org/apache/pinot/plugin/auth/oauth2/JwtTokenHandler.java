@@ -104,6 +104,8 @@ public class JwtTokenHandler implements OAuthTokenHandler {
 
   private String _name;
   private String _issuer;
+  /// `iss` values accepted: the configured issuer and, for a preset, the other spellings its provider uses.
+  private Set<String> _issuers;
   private String _userClaim;
   private String _groupsClaim;
   private boolean _acceptIdTokens;
@@ -115,9 +117,20 @@ public class JwtTokenHandler implements OAuthTokenHandler {
 
   @Override
   public void init(HandlerContext context) {
+    init(context, Collections.emptySet());
+  }
+
+  /// @param issuerAliases other `iss` values the provider puts in its tokens for the same issuer, accepted besides
+  ///     the configured `issuer` (e.g. Google's `accounts.google.com` next to `https://accounts.google.com`); the
+  ///     configured issuer is still the one used for discovery
+  void init(HandlerContext context, Set<String> issuerAliases) {
     _name = context.getName();
     PinotConfiguration config = context.getConfig();
     _issuer = required(config, "issuer");
+    Set<String> issuers = new LinkedHashSet<>();
+    issuers.add(_issuer);
+    issuers.addAll(issuerAliases);
+    _issuers = Collections.unmodifiableSet(issuers);
     boolean requireAudience = config.getProperty("require.audience", true);
     String audienceSetting = config.getProperty("audiences", "");
     Set<String> audiences = csv(audienceSetting);
@@ -182,13 +195,25 @@ public class JwtTokenHandler implements OAuthTokenHandler {
       _processor.setJWSKeySelector(new JWSVerificationKeySelector<>(asymmetric, keys));
     }
 
-    Set<String> requiredClaimNames = new HashSet<>(Arrays.asList("exp", _userClaim));
+    Set<String> requiredClaimNames = new HashSet<>(Arrays.asList("exp", "iss", _userClaim));
     requiredClaimNames.addAll(_requiredClaims.keySet());
     // With require.audience=false and no audiences configured, aud is not checked; configured audiences are always
-    // enforced
+    // enforced. A single issuer is matched exactly by the verifier, several (issuer aliases) by the subclass below
+    JWTClaimsSet exactMatch = _issuers.size() == 1 ? new JWTClaimsSet.Builder().issuer(_issuer).build()
+        : new JWTClaimsSet.Builder().build();
+    Set<String> issuersToCheck = _issuers;
     DefaultJWTClaimsVerifier<SecurityContext> claimsVerifier = new DefaultJWTClaimsVerifier<>(
-        audiences.isEmpty() ? null : audiences,
-        new JWTClaimsSet.Builder().issuer(_issuer).build(), requiredClaimNames, null);
+        audiences.isEmpty() ? null : audiences, exactMatch, requiredClaimNames, null) {
+      @Override
+      public void verify(JWTClaimsSet claims, SecurityContext securityContext)
+          throws BadJWTException {
+        super.verify(claims, securityContext);
+        if (!issuersToCheck.contains(claims.getIssuer())) {
+          throw new BadJWTException("JWT iss claim has value " + claims.getIssuer() + ", must be one of "
+              + issuersToCheck);
+        }
+      }
+    };
     claimsVerifier.setMaxClockSkew(config.getProperty("clock.skew.seconds", 60));
     _processor.setJWTClaimsSetVerifier(claimsVerifier);
   }
@@ -201,6 +226,11 @@ public class JwtTokenHandler implements OAuthTokenHandler {
   /// The issuer this handler accepts; the router sends a JWT only to the handler of its issuer.
   public String getIssuer() {
     return _issuer;
+  }
+
+  /// Every `iss` value this handler accepts: the issuer and its aliases; the router sends tokens of each to it.
+  Set<String> getIssuers() {
+    return _issuers;
   }
 
   @Nullable

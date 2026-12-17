@@ -163,6 +163,39 @@ public class ProviderTokenShapesTest {
         () -> auth(authenticator, _idp.sign(google.audience("other-client.apps.googleusercontent.com").build())));
   }
 
+  /// Google ID tokens name their issuer `https://accounts.google.com` or `accounts.google.com`: the google preset
+  /// accepts both (and routes both to its handler), and nothing else.
+  @Test
+  public void testGooglePresetAcceptsBothIssuerSpellings()
+      throws Exception {
+    Map<String, Object> config = new HashMap<>();
+    config.put("type", "google");
+    config.put("client.ids", "1234567890-abc.apps.googleusercontent.com");
+    config.put("jwks.url", _idp.jwksUrl());
+    config.put("allow.insecure", "true");
+    OAuth2Authenticator authenticator = authenticator(config);
+    JWTClaimsSet.Builder google = _idp.claims("1234567890-abc.apps.googleusercontent.com").subject("1078812345")
+        .claim("email", "alice@example.com").claim("email_verified", true);
+    assertEquals(auth(authenticator, _idp.sign(google.issuer(GOOGLE_ISSUER).build())).getUser(),
+        "alice@example.com");
+    assertEquals(auth(authenticator, _idp.sign(google.issuer("accounts.google.com").build())).getUser(),
+        "alice@example.com");
+    for (String other : List.of("http://accounts.google.com", "https://accounts.google.com/", "google.com")) {
+      AuthenticationException e = expectThrows(AuthenticationException.class,
+          () -> auth(authenticator, _idp.sign(google.issuer(other).build())));
+      assertTrue(e.getMessage().contains("issuer is not configured"), e.getMessage());
+    }
+    authenticator.close();
+
+    // A plain jwt handler still accepts only its configured issuer
+    JwtTokenHandler jwt = new JwtTokenHandler();
+    jwt.init(new SimpleHandlerContext("g", GoogleHandlerPreset.toJwtConfig(new PinotConfiguration(config)), SECRETS));
+    AuthenticationException e = expectThrows(AuthenticationException.class,
+        () -> jwt.validate(_idp.sign(google.issuer("accounts.google.com").build())));
+    assertTrue(e.getMessage().contains("iss"), e.getMessage());
+    assertEquals(jwt.validate(_idp.sign(google.issuer(GOOGLE_ISSUER).build())).getUser(), "alice@example.com");
+  }
+
   /// Uses Google's live discovery document and keys; skipped without internet access.
   @Test
   public void testLiveGoogleDiscoveryAndKeys()
