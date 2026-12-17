@@ -23,9 +23,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.rocksdb.PrimaryKeyLocationStore.Location;
 import org.apache.pinot.segment.spi.IndexSegment;
@@ -35,8 +37,10 @@ import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.mock;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
+import static org.testng.Assert.assertTrue;
 
 
 public class PrimaryKeyLocationStoreTest {
@@ -139,6 +143,47 @@ public class PrimaryKeyLocationStoreTest {
 
     _store.putAllAbsent(List.of(key("small")), List.of(new Location(segment, 1, 1L)), 100);
     assertEquals(_store.getNumPrimaryKeys(), 1001);
+  }
+
+  @Test
+  public void testPurgeUnboundKeysRemovesStaleAndUndecodableValues() {
+    IndexSegment bound = mock(IndexSegment.class);
+    IndexSegment unbound = mock(IndexSegment.class);
+    int boundId = _store.getSegmentRegistry().getOrAssignId(bound);
+    int unboundId = _store.getSegmentRegistry().getOrAssignId(unbound);
+    _store.getPartitionStore().put(PrimaryKeyLocationStore.PRIMARY, key("bound"),
+        MetadataCodec.encodeUpsertValue(boundId, 0, 1L));
+    _store.getPartitionStore().put(PrimaryKeyLocationStore.PRIMARY, key("unbound"),
+        MetadataCodec.encodeUpsertValue(unboundId, 0, 2L));
+    _store.getPartitionStore().put(PrimaryKeyLocationStore.PRIMARY, key("malformed"), new byte[]{1, 2});
+
+    long purged = _store.purgeUnboundKeys(Set.of(boundId));
+    assertEquals(purged, 2);
+    assertNotNull(_store.getPartitionStore().get(PrimaryKeyLocationStore.PRIMARY, key("bound")));
+    assertNull(_store.getPartitionStore().get(PrimaryKeyLocationStore.PRIMARY, key("unbound")));
+    assertNull(_store.getPartitionStore().get(PrimaryKeyLocationStore.PRIMARY, key("malformed")));
+  }
+
+  @Test
+  public void testCancelStopsAThrottledScanPromptly()
+      throws Exception {
+    IndexSegment segment = mock(IndexSegment.class);
+    for (int i = 0; i < 2000; i++) {
+      _store.put(key("k" + i), new Location(segment, i, (long) i));
+    }
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try {
+      Future<Long> future = executor.submit(() -> _store.scanPrimary((k, location) -> false, 1));
+      // The scan is throttled to one key per second, so it sleeps at key 1000. Cancelling must wake it up promptly.
+      Thread.sleep(500);
+      long startNs = System.nanoTime();
+      _store.cancel();
+      future.get(10, TimeUnit.SECONDS);
+      long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+      assertTrue(elapsedMs < 3000, "cancelled scan took " + elapsedMs + "ms to stop");
+    } finally {
+      executor.shutdownNow();
+    }
   }
 
   @Test

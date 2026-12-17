@@ -70,6 +70,8 @@ public class RocksDBPartitionDedupMetadataManager extends BasePartitionDedupMeta
   private boolean _checkpointRunning;
   private volatile boolean _checkpointingPreload;
   private volatile boolean _recoveredFromCheckpoint;
+  /// Set by the table manager when the table is being deleted, so the store and its checkpoint are removed on close.
+  private volatile boolean _deleteStoreOnClose;
   private Map<String, RocksDBRecoveryManifest.Segment> _recoveredSegments = Map.of();
 
   public RocksDBPartitionDedupMetadataManager(String tableNameWithType, int partitionId, DedupContext dedupContext,
@@ -156,7 +158,13 @@ public class RocksDBPartitionDedupMetadataManager extends BasePartitionDedupMeta
         boundIds.add(seg.getId());
       }
     }
-    long numPurged = _store.purgeUnboundKeys(boundIds);
+    long numPurged;
+    try {
+      numPurged = _store.purgeUnboundKeys(boundIds);
+    } catch (RuntimeException e) {
+      _logger.warn("Failed to purge stale keys from the RocksDB dedup checkpoint, rebuilding from segments", e);
+      return false;
+    }
     if (numPurged > 0) {
       _logger.info("Purged {} stale keys from the RocksDB dedup checkpoint that referenced unbound segment ids",
           numPurged);
@@ -450,11 +458,23 @@ public class RocksDBPartitionDedupMetadataManager extends BasePartitionDedupMeta
     return _store.getNumKeys();
   }
 
+  /// Marks the partition store as permanently removed: {@link #close()} then deletes the store and its checkpoint.
+  public void setDeleteStoreOnClose(boolean deleteStoreOnClose) {
+    _deleteStoreOnClose = deleteStoreOnClose;
+  }
+
+  /// Stops accepting operations, cancels any running TTL scan, and wakes threads waiting in close().
+  @Override
+  public synchronized void stop() {
+    _store.cancel();
+    super.stop();
+  }
+
   @Override
   protected void doClose() {
     RocksDBMetadataMetrics.removePartitionGauges(_serverMetrics, _tableNameWithType, _partitionId);
     _store.cancel();
-    if (!_storeConfig.isPersistAcrossRestart()) {
+    if (_deleteStoreOnClose || !_storeConfig.isPersistAcrossRestart()) {
       _store.getPartitionStore().destroy();
     } else {
       _store.close();

@@ -19,6 +19,7 @@
 package org.apache.pinot.segment.local.dedup;
 
 import com.google.common.base.Preconditions;
+import java.io.IOException;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 import org.apache.pinot.common.metrics.ServerMetrics;
@@ -88,5 +89,24 @@ public class RocksDBTableDedupMetadataManager extends BaseTableDedupMetadataMana
   /// Returns true if this table keeps (some of) its partition maps in memory instead of RocksDB.
   public boolean isInMemoryFallback() {
     return _inMemoryReason != null;
+  }
+
+  @Override
+  public void close()
+      throws IOException {
+    boolean tableDeleted = isTableDeleted();
+    for (PartitionDedupMetadataManager metadataManager : _partitionMetadataManagerMap.values()) {
+      if (tableDeleted && metadataManager instanceof RocksDBPartitionDedupMetadataManager) {
+        ((RocksDBPartitionDedupMetadataManager) metadataManager).setDeleteStoreOnClose(true);
+      }
+      metadataManager.close();
+    }
+  }
+
+  /// A table delete removes the table from this server for good, so its stores and checkpoints must be deleted instead
+  /// of kept for a restart. A server shutdown keeps them.
+  private boolean isTableDeleted() {
+    TableDataManager tableDataManager = _context.getTableDataManager();
+    return tableDataManager != null && tableDataManager.isDeleted();
   }
 }

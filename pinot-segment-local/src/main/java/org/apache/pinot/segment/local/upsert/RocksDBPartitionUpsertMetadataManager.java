@@ -94,6 +94,8 @@ public class RocksDBPartitionUpsertMetadataManager extends BasePartitionUpsertMe
   private final RocksDBMetadataStoreConfig _storeConfig;
   private final AtomicBoolean _ttlScanRunning = new AtomicBoolean();
   private volatile boolean _recoveredFromCheckpoint;
+  /// Set by the table manager when the table is being deleted, so the store and its checkpoint are removed on close.
+  private volatile boolean _deleteStoreOnClose;
   private Map<String, RocksDBRecoveryManifest.Segment> _recoveredSegments = Map.of();
 
   public RocksDBPartitionUpsertMetadataManager(String tableNameWithType, int partitionId, UpsertContext context,
@@ -169,7 +171,16 @@ public class RocksDBPartitionUpsertMetadataManager extends BasePartitionUpsertMe
         boundIds.add(seg.getId());
       }
     }
-    long numPurged = _store.purgeUnboundKeys(boundIds);
+    long numPurged;
+    try {
+      numPurged = _store.purgeUnboundKeys(boundIds);
+      // Previous locations are only used to revert a consuming segment in the same run; the in-memory manager
+      // drops them on restart as well.
+      _store.clearPrevious();
+    } catch (RuntimeException e) {
+      _logger.warn("Failed to purge stale keys from the RocksDB checkpoint, rebuilding from segments", e);
+      return false;
+    }
     if (numPurged > 0) {
       _logger.info("Purged {} stale keys from the RocksDB checkpoint that referenced unbound segment ids", numPurged);
       _store.restoreNumPrimaryKeys(manifest.getNumPrimaryKeys() - numPurged);
@@ -219,35 +230,39 @@ public class RocksDBPartitionUpsertMetadataManager extends BasePartitionUpsertMe
     if (!complete || !_storeConfig.isPersistAcrossRestart()) {
       return;
     }
-    // Skip the checkpoint while the async TTL scan is running. The scan modifies bitmaps and RocksDB concurrently,
-    // so a checkpoint taken now could be inconsistent. The next snapshot after the scan finishes will pick it up.
-    if (_ttlScanRunning.get()) {
-      _logger.info("Skip RocksDB checkpoint because an async TTL scan is running");
+    // The async TTL scan modifies bitmaps and RocksDB concurrently, so the checkpoint and the scan must not overlap.
+    // Using the same flag the scan uses makes the guard mutual: whichever starts first blocks the other.
+    if (!_ttlScanRunning.compareAndSet(false, true)) {
+      _logger.info("Skip RocksDB checkpoint because an async TTL scan is already running");
       return;
     }
-    Map<String, RocksDBRecoveryManifest.Segment> segments = new LinkedHashMap<>();
-    for (IndexSegment segment : _trackedSegments) {
-      if (!(segment instanceof ImmutableSegment)) {
-        continue;
-      }
-      long crc;
-      try {
-        crc = Long.parseLong(segment.getSegmentMetadata().getCrc());
-      } catch (NumberFormatException e) {
-        _logger.warn("Skip RocksDB checkpoint; segment {} has no numeric crc", segment.getSegmentName());
-        return;
-      }
-      int id = _store.getSegmentRegistry().getId(segment);
-      long refCount = id >= 0 ? _store.getSegmentRegistry().getRefCount(id) : 0;
-      segments.put(segment.getSegmentName(), new RocksDBRecoveryManifest.Segment(crc, id, refCount));
-    }
-    int nextId = _store.getSegmentRegistry().getNextId();
-    RocksDBRecoveryManifest manifest =
-        new RocksDBRecoveryManifest(recoveryFingerprint(), getWatermark(), getNumPrimaryKeys(), nextId, segments);
     try {
-      _store.getPartitionStore().checkpoint(manifest);
-    } catch (RuntimeException e) {
-      _logger.warn("Failed to checkpoint the RocksDB metadata store; restart will rebuild from segments", e);
+      Map<String, RocksDBRecoveryManifest.Segment> segments = new LinkedHashMap<>();
+      for (IndexSegment segment : _trackedSegments) {
+        if (!(segment instanceof ImmutableSegment)) {
+          continue;
+        }
+        long crc;
+        try {
+          crc = Long.parseLong(segment.getSegmentMetadata().getCrc());
+        } catch (NumberFormatException e) {
+          _logger.warn("Skip RocksDB checkpoint; segment {} has no numeric crc", segment.getSegmentName());
+          return;
+        }
+        int id = _store.getSegmentRegistry().getId(segment);
+        long refCount = id >= 0 ? _store.getSegmentRegistry().getRefCount(id) : 0;
+        segments.put(segment.getSegmentName(), new RocksDBRecoveryManifest.Segment(crc, id, refCount));
+      }
+      int nextId = _store.getSegmentRegistry().getNextId();
+      RocksDBRecoveryManifest manifest =
+          new RocksDBRecoveryManifest(recoveryFingerprint(), getWatermark(), getNumPrimaryKeys(), nextId, segments);
+      try {
+        _store.getPartitionStore().checkpoint(manifest);
+      } catch (RuntimeException e) {
+        _logger.warn("Failed to checkpoint the RocksDB metadata store; restart will rebuild from segments", e);
+      }
+    } finally {
+      _ttlScanRunning.set(false);
     }
   }
 
@@ -724,11 +739,23 @@ public class RocksDBPartitionUpsertMetadataManager extends BasePartitionUpsertMe
     return record;
   }
 
+  /// Marks the partition store as permanently removed: {@link #close()} then deletes the store and its checkpoint.
+  public void setDeleteStoreOnClose(boolean deleteStoreOnClose) {
+    _deleteStoreOnClose = deleteStoreOnClose;
+  }
+
+  /// Stops accepting operations, cancels any running TTL scan, and wakes threads waiting in close().
+  @Override
+  public synchronized void stop() {
+    _store.cancel();
+    super.stop();
+  }
+
   @Override
   protected void doClose() {
     RocksDBMetadataMetrics.removePartitionGauges(_serverMetrics, _tableNameWithType, _partitionId);
     _store.cancel();
-    if (!_storeConfig.isPersistAcrossRestart()) {
+    if (_deleteStoreOnClose || !_storeConfig.isPersistAcrossRestart()) {
       _store.getPartitionStore().destroy();
     } else {
       _store.close();

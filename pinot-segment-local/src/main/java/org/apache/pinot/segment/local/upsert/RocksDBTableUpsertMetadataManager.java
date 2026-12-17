@@ -172,8 +172,19 @@ public class RocksDBTableUpsertMetadataManager extends BaseTableUpsertMetadataMa
   @Override
   public void close()
       throws IOException {
+    boolean tableDeleted = isTableDeleted();
     for (BasePartitionUpsertMetadataManager metadataManager : _partitionMetadataManagerMap.values()) {
+      if (tableDeleted && metadataManager instanceof RocksDBPartitionUpsertMetadataManager) {
+        ((RocksDBPartitionUpsertMetadataManager) metadataManager).setDeleteStoreOnClose(true);
+      }
       metadataManager.close();
     }
+  }
+
+  /// A table delete removes the table from this server for good, so its stores and checkpoints must be deleted instead
+  /// of kept for a restart. A server shutdown keeps them.
+  private boolean isTableDeleted() {
+    TableDataManager tableDataManager = _context.getTableDataManager();
+    return tableDataManager != null && tableDataManager.isDeleted();
   }
 }
