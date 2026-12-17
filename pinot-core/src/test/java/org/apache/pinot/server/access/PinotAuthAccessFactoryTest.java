@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.server.access;
 
+import java.util.List;
 import java.util.Map;
 import javax.ws.rs.NotAuthorizedException;
 import javax.ws.rs.core.HttpHeaders;
@@ -32,6 +33,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
@@ -120,5 +122,24 @@ public class PinotAuthAccessFactoryTest {
         "service accounts are not filtered");
     assertTrue(accessControl.hasDataAccess(httpBearer("svc-pinot"), "orders_REALTIME"),
         "service accounts are not filtered");
+
+    // A gRPC query is allowed, restricted to the row filters, which the server applies
+    assertEquals(accessControl.authorizeQuery(bearer("alice"), "orders_REALTIME").getRLSFilters().orElseThrow(),
+        List.of("region = 'south'"));
+    assertTrue(accessControl.authorizeQuery(bearer("alice"), "customers_OFFLINE").getRLSFilters().isEmpty(),
+        "no filter on that table");
+    assertTrue(accessControl.authorizeQuery(bearer("bob"), "orders_OFFLINE").getRLSFilters().isEmpty(),
+        "unfiltered user");
+    assertTrue(accessControl.authorizeQuery(bearer("svc-pinot"), "orders_OFFLINE").getRLSFilters().isEmpty(),
+        "service accounts are not filtered");
+    assertNull(accessControl.authorizeQuery(bearer("alice"), "payments_OFFLINE"), "no rule grants that table");
+    expectThrows(NotAuthorizedException.class, () -> accessControl.authorizeQuery(bearer("bad"), "orders_OFFLINE"));
+  }
+
+  @Test
+  public void testQueryRefusedWhenRowFiltersCannotBeRead() {
+    AccessControl accessControl = accessControl();
+    TestAuth.Authorizer.ALLOWED.add("rowboom ServerQuery on default.orders");
+    assertNull(accessControl.authorizeQuery(bearer("rowboom"), "orders_OFFLINE"));
   }
 }

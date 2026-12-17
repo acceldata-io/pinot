@@ -20,6 +20,7 @@ package org.apache.pinot.server.access;
 
 import io.netty.channel.ChannelHandlerContext;
 import java.util.Collection;
+import java.util.List;
 import javax.annotation.Nullable;
 import javax.ws.rs.NotAuthorizedException;
 import org.apache.pinot.core.auth.TargetType;
@@ -29,8 +30,12 @@ import org.apache.pinot.plugin.auth.spi.Permission;
 import org.apache.pinot.plugin.auth.spi.PinotPrincipal;
 import org.apache.pinot.spi.auth.AuthorizationResult;
 import org.apache.pinot.spi.auth.BasicAuthorizationResultImpl;
+import org.apache.pinot.spi.auth.TableRowColAccessResult;
+import org.apache.pinot.spi.auth.TableRowColAccessResultImpl;
 import org.apache.pinot.spi.auth.server.RequesterIdentity;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 
 /// Server and Minion access control of the pluggable authentication and authorization framework: the cluster's one
@@ -41,13 +46,16 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 ///
 /// - Admin API: the cluster `ADMIN` permission (access type `manage_cluster_config`). Pinot's own calls use service
 ///   accounts, which are always allowed.
-/// - Data access (segment and valid-doc-id downloads, gRPC queries): `READ` on the table (access type `query`). The
-///   server does not apply row filters, so data access is refused to a principal with row filters on the table
-///   (service accounts excepted): it reads that table through the broker, which applies them.
+/// - Data access (segment and valid-doc-id downloads): `READ` on the table (access type `query`). Row filters cannot
+///   be applied to whole segments, so data access is refused to a principal with row filters on the table (service
+///   accounts excepted): it reads that table through a query.
+/// - gRPC queries sent straight to the server (e.g. by the Spark connector): `READ` on the table (access type
+///   `query`), restricted to the principal's row filters on the table, which the server applies like the broker.
 /// - Query channels between brokers and servers are secured by TLS, not by this access control.
 ///
 /// A missing or rejected credential raises [NotAuthorizedException] (HTTP 401) with the method's challenge.
 public class PinotAuthAccessFactory implements AccessControlFactory {
+  private static final Logger LOGGER = LoggerFactory.getLogger(PinotAuthAccessFactory.class);
   private static final String AUTHORIZATION_KEY = "authorization";
 
   private AccessControl _accessControl;
@@ -89,6 +97,27 @@ public class PinotAuthAccessFactory implements AccessControlFactory {
     public boolean hasDataAccess(RequesterIdentity requesterIdentity, String tableName) {
       return _enforcer.isAllowed(authenticate(requesterIdentity), AccessEnforcer.request(TargetType.TABLE, tableName,
           AccessEnforcer.SERVER_DATA_ACCESS_ACTION, Permission.READ, "query"));
+    }
+
+    @Nullable
+    @Override
+    public TableRowColAccessResult authorizeQuery(RequesterIdentity requesterIdentity, String tableName) {
+      PinotPrincipal principal = authenticate(requesterIdentity);
+      if (!_enforcer.isAllowed(principal, AccessEnforcer.request(TargetType.TABLE, tableName,
+          AccessEnforcer.SERVER_QUERY_ACTION, Permission.READ, "query"))) {
+        return null;
+      }
+      List<String> rowFilters;
+      try {
+        rowFilters = _enforcer.getRowFilters(principal, tableName);
+      } catch (RuntimeException e) {
+        // Without its row filters the query cannot be restricted: deny it
+        LOGGER.error("Reading the row filters of user '{}' on table {} failed; denying the query", principal.getUser(),
+            tableName, e);
+        return null;
+      }
+      return rowFilters.isEmpty() ? TableRowColAccessResultImpl.unrestricted()
+          : new TableRowColAccessResultImpl(rowFilters);
     }
 
     private PinotPrincipal authenticate(RequesterIdentity requesterIdentity) {

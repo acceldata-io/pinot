@@ -63,10 +63,14 @@ import org.slf4j.LoggerFactory;
 public final class AccessEnforcer implements AutoCloseable {
   /// Action of the security audit event recording the row filters a query of a table is restricted to.
   public static final String ROW_FILTER_ACTION = "RowFilter";
-  /// Action of a data access on a server (segment and valid-doc-id downloads, server gRPC queries). Servers do not
-  /// apply row filters, so it is refused to principals whose queries of the table are row-filtered: their rows can
-  /// only be read through a broker query.
+  /// Action of a data access on a server that hands out whole segments or segment data (segment and valid-doc-id
+  /// downloads). Row filters cannot be applied to it, so it is refused to principals whose queries of the table are
+  /// row-filtered: their rows can only be read through a query.
   public static final String SERVER_DATA_ACCESS_ACTION = "ServerDataAccess";
+  /// Action of a query sent straight to a server over gRPC (e.g. by the Spark connector). The server restricts it to
+  /// the principal's row filters ([#getRowFilters]) like the broker does, so it is not refused to row-filtered
+  /// principals.
+  public static final String SERVER_QUERY_ACTION = "ServerQuery";
   private static final Logger LOGGER = LoggerFactory.getLogger(AccessEnforcer.class);
 
   private final PinotAuthenticator _authenticator;
@@ -235,8 +239,9 @@ public final class AccessEnforcer implements AutoCloseable {
     return false;
   }
 
-  /// Whether the request hands out a table's rows without the broker, so that row filters cannot be applied: a
-  /// segment download from the controller, or any data access on a server ([#SERVER_DATA_ACCESS_ACTION]).
+  /// Whether the request hands out a table's rows where row filters cannot be applied: a segment download from the
+  /// controller, or a segment data access on a server ([#SERVER_DATA_ACCESS_ACTION]). A server query
+  /// ([#SERVER_QUERY_ACTION]) is restricted to the row filters instead.
   private static boolean exposesRows(AccessRequest request) {
     return request.getResourceType() == ResourceType.TABLE
         && (Actions.Table.DOWNLOAD_SEGMENT.equals(request.getAction())
@@ -309,8 +314,8 @@ public final class AccessEnforcer implements AutoCloseable {
     }
   }
 
-  /// Row filters for a principal querying a table: none for service accounts, otherwise the authorizer's. The broker
-  /// requires every returned filter.
+  /// Row filters for a principal querying a table: none for service accounts, otherwise the authorizer's. The broker,
+  /// and a server for a query sent to it directly, requires every returned filter.
   ///
   /// The security audit records them as a [#ROW_FILTER_ACTION] decision on the table: `allowed` with the filters the
   /// query is restricted to (with allowed decisions audited), or `denied` when a filter does not parse, for which the
