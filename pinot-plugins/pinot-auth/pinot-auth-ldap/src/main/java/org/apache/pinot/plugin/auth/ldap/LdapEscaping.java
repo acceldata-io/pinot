@@ -23,6 +23,9 @@ import javax.annotation.Nullable;
 /// Escaping of user input before it enters an LDAP filter or a distinguished name, so a user name cannot change the
 /// meaning of a search (LDAP injection, e.g. `*)(uid=*`) or of a bind DN. Stateless and thread-safe.
 final class LdapEscaping {
+  /// Longest user name logged as is (after escaping); longer ones are cut, see [#userForLog]
+  static final int MAX_LOGGED_USER_NAME = 128;
+
   private LdapEscaping() {
   }
 
@@ -119,6 +122,27 @@ final class LdapEscaping {
       }
     }
     return out == null ? text : out.toString();
+  }
+
+  /// A user name from a client for a log line: escaped as by [#forLog], and cut to at most [#MAX_LOGGED_USER_NAME]
+  /// characters (never inside an escape or a surrogate pair), followed by `...(<n> chars)` with the length of the
+  /// name as sent, so a client cannot fill the log (or the audit trail fed from it) with huge names.
+  static String userForLog(@Nullable String name) {
+    String escaped = forLog(name);
+    if (escaped.length() <= MAX_LOGGED_USER_NAME) {
+      return escaped;
+    }
+    StringBuilder out = new StringBuilder(MAX_LOGGED_USER_NAME + 24);
+    for (int i = 0; i < name.length(); ) {
+      int end = i + Character.charCount(name.codePointAt(i));
+      String piece = forLog(name.substring(i, end));
+      if (out.length() + piece.length() > MAX_LOGGED_USER_NAME) {
+        break;
+      }
+      out.append(piece);
+      i = end;
+    }
+    return out.append("...(").append(name.length()).append(" chars)").toString();
   }
 
   /// Replaces `{0}` (and `{1}` when given) in a filter or DN template with already escaped values.

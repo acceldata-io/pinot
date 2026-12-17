@@ -68,8 +68,9 @@ import org.slf4j.LoggerFactory;
 ///   (and at most one wrong password), whatever the number of requests waiting for it.
 ///
 /// A rejected sign-in answers 401 with `WWW-Authenticate: Basic realm="pinot"`; the reason is logged, never the
-/// password; user names come from the client and are logged with control characters escaped. When no directory server
-/// answers, the request is refused (never let through). Thread-safe after [#init].
+/// password; user names come from the client and are logged with control characters escaped, and cut to 128
+/// characters. When no directory server answers, the request is refused (never let through). Thread-safe after
+/// [#init].
 public class LdapAuthenticator implements PinotAuthenticator {
   private static final Logger LOGGER = LoggerFactory.getLogger(LdapAuthenticator.class);
   private static final String CHALLENGE = AuthenticationException.challengeFor(AuthMethod.LDAP);
@@ -143,12 +144,12 @@ public class LdapAuthenticator implements PinotAuthenticator {
         return principal(checkOnce(user, password));
       } catch (LdapDirectory.InvalidCredentialsException e) {
         AuthMetrics.mark(METRICS + "rejected");
-        LOGGER.info("LDAP sign-in of '{}' refused: {}", LdapEscaping.forLog(user),
+        LOGGER.info("LDAP sign-in of '{}' refused: {}", LdapEscaping.userForLog(user),
             LdapEscaping.forLog(e.getMessage()));
         throw new AuthenticationException("Invalid user name or password", CHALLENGE);
       } catch (LdapDirectory.DirectoryUnavailableException e) {
         AuthMetrics.mark(METRICS + "unavailable");
-        LOGGER.warn("LDAP sign-in of '{}' refused: {}", LdapEscaping.forLog(user),
+        LOGGER.warn("LDAP sign-in of '{}' refused: {}", LdapEscaping.userForLog(user),
             LdapEscaping.forLog(e.getMessage()));
         throw new AuthenticationException("Directory unavailable", CHALLENGE);
       } finally {
@@ -169,7 +170,8 @@ public class LdapAuthenticator implements PinotAuthenticator {
         AuthMetrics.mark(METRICS + "throttled");
         if (_cache.logThrottled(user)) {
           LOGGER.warn("LDAP sign-in of '{}' refused without asking the directory: too many wrong passwords recently "
-              + "(further refusals of this user are not logged during the failure window)", LdapEscaping.forLog(user));
+              + "(further refusals of this user are not logged during the failure window)",
+              LdapEscaping.userForLog(user));
         }
         throw new AuthenticationException("Invalid user name or password", CHALLENGE);
       default:
