@@ -18,12 +18,22 @@
  */
 package org.apache.pinot.plugin.auth.ldap;
 
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
 import java.io.File;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.pinot.plugin.auth.spi.AuthCredential;
 import org.apache.pinot.plugin.auth.spi.AuthMethodSelector;
 import org.apache.pinot.plugin.auth.spi.AuthenticationException;
@@ -345,6 +355,153 @@ public class LdapAuthenticatorTest {
     assertEquals(authenticator(config).authenticate(basic("alice", ALICE_PASSWORD)).getUser(), "alice");
     config.put("urls", "ldaps://localhost:" + closed);
     assertRefused(authenticator(config), basic("alice", ALICE_PASSWORD), "Directory unavailable");
+  }
+
+  @Test(timeOut = 30_000)
+  public void testStalledStartTlsHandshakeTimesOut()
+      throws Exception {
+    // A server that accepts StartTLS and then never answers the TLS handshake: the sign-in must fail within the read
+    // timeout, not hang
+    try (StalledStartTlsServer server = new StalledStartTlsServer()) {
+      Map<String, Object> config = new HashMap<>();
+      config.put("urls", "ldap://127.0.0.1:" + server._socket.getLocalPort());
+      config.put("start.tls", "true");
+      config.put("connect.timeout.ms", "1000");
+      config.put("read.timeout.ms", "1000");
+      config.put("bind.mode", "direct");
+      config.put("user.dn.pattern", "uid={0},ou=people," + BASE);
+      long start = System.nanoTime();
+      LdapDirectory.DirectoryUnavailableException e = expectThrows(LdapDirectory.DirectoryUnavailableException.class,
+          () -> directory(config).authenticate("alice", ALICE_PASSWORD.toCharArray()));
+      long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+      assertTrue(server._startTlsRequests.get() > 0, "the client never asked for StartTLS");
+      assertTrue(e.getMessage().contains("no answer in time"), e.getMessage());
+      assertTrue(elapsedMs < 10_000, "took " + elapsedMs + " ms");
+      assertRefused(authenticator(config), basic("alice", ALICE_PASSWORD), "Directory unavailable");
+    }
+  }
+
+  @Test
+  public void testStartTlsConnectionOutlivesTheHandshakeTimeout()
+      throws Exception {
+    // The handshake's socket timeout is lifted after the handshake: an idle StartTLS connection stays usable
+    Map<String, Object> config = new HashMap<>();
+    config.put("urls", "ldap://localhost:" + _ldapPort);
+    config.put("start.tls", "true");
+    config.put("truststore.path", _truststore.getAbsolutePath());
+    config.put("truststore.password.alias", "ldap.truststore.password");
+    config.put("read.timeout.ms", "300");
+    config.put("bind.mode", "direct");
+    config.put("user.dn.pattern", "uid={0},ou=people," + BASE);
+    String dn = "uid=alice,ou=people," + BASE;
+    javax.naming.ldap.LdapContext context = directory(config).open(dn, ALICE_PASSWORD.toCharArray(), false);
+    try {
+      Thread.sleep(1000);
+      assertEquals(context.getAttributes(dn, new String[]{"uid"}).get("uid").get(), "alice");
+    } finally {
+      LdapDirectory.close(context);
+    }
+  }
+
+  /// A plain LDAP server that answers a bind and the StartTLS request with success, then reads whatever the client
+  /// sends (its TLS ClientHello) and never answers.
+  private static final class StalledStartTlsServer implements AutoCloseable {
+    final ServerSocket _socket;
+    final AtomicInteger _startTlsRequests = new AtomicInteger();
+    private final List<Socket> _clients = new CopyOnWriteArrayList<>();
+
+    StalledStartTlsServer()
+        throws IOException {
+      _socket = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+      Thread acceptor = new Thread(this::accept, "stalled-starttls");
+      acceptor.setDaemon(true);
+      acceptor.start();
+    }
+
+    private void accept() {
+      while (!_socket.isClosed()) {
+        try {
+          Socket client = _socket.accept();
+          _clients.add(client);
+          Thread handler = new Thread(() -> serve(client), "stalled-starttls-client");
+          handler.setDaemon(true);
+          handler.start();
+        } catch (IOException e) {
+          return;
+        }
+      }
+    }
+
+    private void serve(Socket client) {
+      try {
+        DataInputStream in = new DataInputStream(client.getInputStream());
+        OutputStream out = client.getOutputStream();
+        while (true) {
+          if (in.read() != 0x30) {
+            break;  // not an LDAP message: the TLS handshake started
+          }
+          byte[] message = new byte[length(in)];
+          in.readFully(message);
+          // messageID: INTEGER (tag 0x02, short length), then the protocol operation
+          int idLength = message[1];
+          byte[] id = Arrays.copyOfRange(message, 0, 2 + idLength);
+          int operation = message[2 + idLength] & 0xff;
+          byte[] response;
+          if (operation == 0x60) {
+            // BindResponse: success
+            response = new byte[]{0x61, 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00};
+          } else if (operation == 0x77) {
+            // ExtendedResponse: success, responseName = the StartTLS OID
+            _startTlsRequests.incrementAndGet();
+            byte[] oid = "1.3.6.1.4.1.1466.20037".getBytes(StandardCharsets.US_ASCII);
+            ByteArrayOutputStream body = new ByteArrayOutputStream();
+            body.write(new byte[]{0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00, (byte) 0x8a, (byte) oid.length});
+            body.write(oid);
+            response = concat(new byte[]{0x78, (byte) body.size()}, body.toByteArray());
+          } else {
+            continue;
+          }
+          byte[] content = concat(id, response);
+          out.write(concat(new byte[]{0x30, (byte) content.length}, content));
+          out.flush();
+        }
+        // Stall: swallow the handshake, answer nothing, keep the connection open
+        byte[] buffer = new byte[4096];
+        while (in.read(buffer) >= 0) {
+          // nothing
+        }
+      } catch (IOException e) {
+        // closed
+      }
+    }
+
+    private static int length(DataInputStream in)
+        throws IOException {
+      int first = in.readUnsignedByte();
+      if (first < 0x80) {
+        return first;
+      }
+      int length = 0;
+      for (int i = 0; i < (first & 0x7f); i++) {
+        length = (length << 8) | in.readUnsignedByte();
+      }
+      return length;
+    }
+
+    private static byte[] concat(byte[] a, byte[] b) {
+      byte[] result = Arrays.copyOf(a, a.length + b.length);
+      System.arraycopy(b, 0, result, a.length, b.length);
+      return result;
+    }
+
+    @Override
+    public void close()
+        throws IOException {
+      _socket.close();
+      for (Socket client : _clients) {
+        client.close();
+      }
+    }
   }
 
   @Test
