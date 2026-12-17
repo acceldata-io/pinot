@@ -26,10 +26,15 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
+import org.apache.pinot.client.utils.ConnectionUtils;
+import org.apache.pinot.client.utils.DriverUtils;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
@@ -46,7 +51,9 @@ public class PinotControllerTransportHeadersTest {
       throws IOException {
     _server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
     _server.createContext("/", exchange -> {
-      _authorizations.add(String.valueOf(exchange.getRequestHeaders().getFirst("Authorization")));
+      // Every Authorization header of the request, so that a duplicate shows up
+      List<String> authorization = exchange.getRequestHeaders().get("Authorization");
+      _authorizations.add(authorization == null ? "null" : String.join(" | ", authorization));
       byte[] body = "{\"tables\":[]}".getBytes(StandardCharsets.UTF_8);
       exchange.sendResponseHeaders(200, body.length);
       try (OutputStream out = exchange.getResponseBody()) {
@@ -59,6 +66,71 @@ public class PinotControllerTransportHeadersTest {
   @AfterClass
   public void stop() {
     _server.stop(0);
+  }
+
+  @BeforeMethod
+  public void reset() {
+    _authorizations.clear();
+  }
+
+  /// Supplies a fresh token, as a JDBC `headersSupplier` class would.
+  public static class TokenSupplier implements Supplier<Map<String, String>> {
+    @Override
+    public Map<String, String> get() {
+      return Map.of("Authorization", "Bearer fresh");
+    }
+  }
+
+  /// The driver passes the fixed headers (`headers.<name>`, user / password) and the `headersSupplier` headers to the
+  /// transport; header names are case-insensitive, so the supplied `Authorization` replaces a fixed `authorization`
+  /// instead of being sent as a second Authorization header.
+  @Test
+  public void testSuppliedHeaderReplacesFixedHeaderOfAnyCase()
+      throws Exception {
+    Properties info = new Properties();
+    info.setProperty("headers.authorization", "Basic YWRtaW46YWRtaW4=");
+    info.setProperty(ConnectionUtils.HEADERS_SUPPLIER, TokenSupplier.class.getName());
+    PinotControllerTransportFactory factory = new PinotControllerTransportFactory();
+    factory.setHeaders(ConnectionUtils.getHeadersFromProperties(info));
+    factory.setHeadersSupplier(ConnectionUtils.getHeadersSupplierFromProperties(info));
+    PinotControllerTransport transport = factory.buildTransport();
+    transport.getAllTables("127.0.0.1:" + _server.getAddress().getPort());
+    transport.close();
+    assertEquals(_authorizations, List.of("Bearer fresh"));
+  }
+
+  /// An explicit `headers.authorization` (any case) wins over `user` / `password` and is sent once, not next to a
+  /// Basic header built from them; an `Authorization` property replaces it, again as the only Authorization header.
+  @Test
+  public void testExplicitAuthorizationHeaderOfAnyCaseWinsOverUserAndPassword()
+      throws Exception {
+    Properties info = new Properties();
+    info.setProperty("headers.authorization", "Bearer explicit");
+    info.setProperty(DriverUtils.USER_PROPERTY, "admin");
+    info.setProperty(DriverUtils.PASSWORD_PROPERTY, "secret");
+    assertEquals(sendWithDriverHeaders(info), List.of("Bearer explicit"));
+
+    info.setProperty("AUTHORIZATION", "Bearer property");
+    assertEquals(sendWithDriverHeaders(info), List.of("Bearer property"));
+
+    Properties userOnly = new Properties();
+    userOnly.setProperty(DriverUtils.USER_PROPERTY, "admin");
+    userOnly.setProperty(DriverUtils.PASSWORD_PROPERTY, "secret");
+    assertEquals(sendWithDriverHeaders(userOnly), List.of("Basic YWRtaW46c2VjcmV0"));
+  }
+
+  /// The headers the driver builds from the connection properties, sent with one controller request.
+  private List<String> sendWithDriverHeaders(Properties info)
+      throws Exception {
+    _authorizations.clear();
+    Map<String, String> headers = ConnectionUtils.getHeadersFromProperties(info);
+    DriverUtils.handleAuth(info, headers);
+    PinotControllerTransportFactory factory = new PinotControllerTransportFactory();
+    factory.setHeaders(headers);
+    PinotControllerTransport transport = factory.buildTransport();
+    transport.getAllTables("127.0.0.1:" + _server.getAddress().getPort());
+    transport.close();
+    return List.copyOf(_authorizations);
   }
 
   @Test

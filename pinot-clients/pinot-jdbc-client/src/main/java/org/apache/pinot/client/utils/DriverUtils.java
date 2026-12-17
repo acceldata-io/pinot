@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.regex.Pattern;
+import javax.annotation.Nullable;
 import javax.net.ssl.SSLContext;
 import org.apache.commons.configuration2.MapConfiguration;
 import org.apache.commons.lang3.StringUtils;
@@ -70,10 +71,13 @@ public class DriverUtils {
     return TlsUtils.getSslContext();
   }
 
+  /// Sets the `Authorization` header of a connection. Header names are case-insensitive, so the header is set once
+  /// whatever the case used in the properties. Precedence: an `Authorization` property (any case) over a
+  /// `headers.Authorization` property (any case, already in `headers`) over `user` / `password`.
   public static void handleAuth(Properties info, Map<String, String> headers)
       throws SQLException {
 
-    if (info.containsKey(USER_PROPERTY) && !headers.containsKey(AUTH_HEADER)) {
+    if (info.containsKey(USER_PROPERTY) && findAuthHeader(headers) == null) {
       String username = info.getProperty(USER_PROPERTY);
       String password = info.getProperty(PASSWORD_PROPERTY, "");
       if (StringUtils.isAnyEmpty(username, password)) {
@@ -85,10 +89,25 @@ public class DriverUtils {
     }
     for (Object key : info.keySet()) {
       if (key.toString().equalsIgnoreCase(AUTH_HEADER)) {
+        String existing = findAuthHeader(headers);
+        if (existing != null) {
+          headers.remove(existing);
+        }
         headers.put(AUTH_HEADER, info.getProperty(key.toString()));
         break;
       }
     }
+  }
+
+  /// The key of the `Authorization` header in the given headers, in whatever case, or `null`.
+  @Nullable
+  private static String findAuthHeader(Map<String, String> headers) {
+    for (String name : headers.keySet()) {
+      if (name.equalsIgnoreCase(AUTH_HEADER)) {
+        return name;
+      }
+    }
+    return null;
   }
 
   public static List<String> getBrokersFromURL(String url) {

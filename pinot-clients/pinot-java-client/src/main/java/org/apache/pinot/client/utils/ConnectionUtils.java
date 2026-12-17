@@ -22,6 +22,8 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
@@ -55,7 +57,7 @@ public class ConnectionUtils {
 
   /// Connection property naming a class that supplies request headers each time a request is sent, e.g. a fresh
   /// OAuth 2.0 token: it must implement `Supplier<Map<String, String>>` and have a public no-argument constructor.
-  /// Its headers are added to the fixed `headers.<name>` ones and win over them.
+  /// Its headers are added to the fixed `headers.<name>` ones and win over them, whatever the case of the names.
   public static final String HEADERS_SUPPLIER = "headersSupplier";
 
   /// The request headers of a connection: the fixed `headers.<name>` properties and, with [#HEADERS_SUPPLIER], the
@@ -71,7 +73,9 @@ public class ConnectionUtils {
     return combine(fixed, instantiateHeadersSupplier(className.trim()));
   }
 
-  /// Fixed headers plus the headers of a supplier, obtained again on every call; the supplier's win.
+  /// Fixed headers plus the headers of a supplier, obtained again on every call; the supplier's win. Header names are
+  /// case-insensitive (RFC 9110), so a supplied `Authorization` replaces a fixed `authorization` rather than being
+  /// sent next to it.
   public static Supplier<Map<String, String>> combine(@Nullable Map<String, String> fixed,
       @Nullable Supplier<Map<String, String>> dynamic) {
     Map<String, String> fixedCopy = fixed == null ? Map.of() : Map.copyOf(fixed);
@@ -79,11 +83,19 @@ public class ConnectionUtils {
       return () -> fixedCopy;
     }
     return () -> {
-      Map<String, String> headers = new HashMap<>(fixedCopy);
       Map<String, String> supplied = dynamic.get();
-      if (supplied != null) {
-        headers.putAll(supplied);
+      if (supplied == null || supplied.isEmpty()) {
+        return new HashMap<>(fixedCopy);
       }
+      Set<String> suppliedNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+      suppliedNames.addAll(supplied.keySet());
+      Map<String, String> headers = new HashMap<>();
+      fixedCopy.forEach((name, value) -> {
+        if (!suppliedNames.contains(name)) {
+          headers.put(name, value);
+        }
+      });
+      headers.putAll(supplied);
       return headers;
     };
   }
