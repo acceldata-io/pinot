@@ -18,7 +18,12 @@
  */
 package org.apache.pinot.broker.requesthandler;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.grpc.ConnectivityState;
+import io.grpc.Status;
+import io.grpc.StatusException;
+import io.grpc.StatusRuntimeException;
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -28,6 +33,7 @@ import java.util.concurrent.TimeUnit;
 import javax.annotation.concurrent.ThreadSafe;
 import org.apache.pinot.broker.broker.AccessControlFactory;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
+import org.apache.pinot.common.auth.AuthProviderUtils;
 import org.apache.pinot.common.config.GrpcConfig;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.failuredetector.FailureDetector;
@@ -115,10 +121,38 @@ public class GrpcBrokerRequestHandler extends BaseSingleStageBrokerRequestHandle
           requestContext.isSampledRequest());
     }
     long reduceStartTimeNs = System.nanoTime();
-    BrokerResponseNative brokerResponse =
-        _streamingReduceService.reduceOnStreamResponse(originalBrokerRequest, responseMap, timeoutMs, _brokerMetrics);
+    BrokerResponseNative brokerResponse = reduceServerResponses(originalBrokerRequest, responseMap, timeoutMs);
     brokerResponse.setBrokerReduceTimeMs(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - reduceStartTimeNs));
     return brokerResponse;
+  }
+
+  /// Reduces the servers' streamed answers. When a server refused the broker's credential (gRPC `UNAUTHENTICATED`,
+  /// the server's HTTP 401), the server credential provider is told once, so that a renewable credential (e.g. a
+  /// short-lived OAuth 2.0 token) is replaced before the next query. The query itself is not retried: it fails as
+  /// before.
+  @VisibleForTesting
+  BrokerResponseNative reduceServerResponses(BrokerRequest brokerRequest,
+      Map<ServerRoutingInstance, Iterator<Server.ServerResponse>> responseMap, long timeoutMs)
+      throws IOException {
+    try {
+      return _streamingReduceService.reduceOnStreamResponse(brokerRequest, responseMap, timeoutMs, _brokerMetrics);
+    } catch (IOException | RuntimeException e) {
+      if (isUnauthenticated(e) && _serverAdminAuthProvider != null) {
+        _serverAdminAuthProvider.onUnauthorized();
+      }
+      throw e;
+    }
+  }
+
+  /// Whether a gRPC `UNAUTHENTICATED` status is anywhere in the cause chain of the failure.
+  private static boolean isUnauthenticated(Throwable failure) {
+    for (Throwable t = failure; t != null; t = t.getCause()) {
+      if (Status.fromThrowable(t).getCode() == Status.Code.UNAUTHENTICATED
+          && (t instanceof StatusRuntimeException || t instanceof StatusException)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -135,14 +169,7 @@ public class GrpcBrokerRequestHandler extends BaseSingleStageBrokerRequestHandle
       try {
         String cid = QueryThreadContext.get().getExecutionContext().getCid();
         Iterator<Server.ServerResponse> streamingResponse = _streamingQueryClient.submit(serverInstance,
-            new ServerGrpcRequestBuilder()
-                .setRequestId(requestId)
-                .setCid(cid)
-                .setBrokerId(_brokerId)
-                .setEnableTrace(trace)
-                .setEnableStreaming(true)
-                .setBrokerRequest(brokerRequest)
-                .setSegments(segments).build());
+            buildServerRequest(requestId, cid, trace, brokerRequest, segments));
         responseMap.put(serverInstance.toServerRoutingInstance(tableType, ServerInstance.RoutingType.GRPC),
             streamingResponse);
       } catch (Exception e) {
@@ -150,6 +177,30 @@ public class GrpcBrokerRequestHandler extends BaseSingleStageBrokerRequestHandle
         _failureDetector.markServerUnhealthy(serverInstance.getInstanceId(), serverInstance.getHostname());
       }
     }
+  }
+
+  /// The gRPC query of the given segments. It carries the broker's credential for server calls
+  /// (`pinot.broker.server.admin.auth`), which servers that require authentication check before they run the query;
+  /// the broker has authorized the requester itself. The credential is read for every request, so a renewed one is
+  /// used as soon as the provider has it.
+  ///
+  /// The credential travels in the gRPC request metadata, so anyone who can read the broker-to-server traffic can
+  /// read it: when that network is not trusted, enable TLS for the broker-to-server gRPC channel ([GrpcConfig]
+  /// `usePlainText=false` with its `tls.*` settings in the broker configuration, and TLS on the servers' gRPC query
+  /// server).
+  @VisibleForTesting
+  Server.ServerRequest buildServerRequest(long requestId, String cid, boolean trace, BrokerRequest brokerRequest,
+      List<String> segments) {
+    return new ServerGrpcRequestBuilder()
+        .setRequestId(requestId)
+        .setCid(cid)
+        .setBrokerId(_brokerId)
+        .setEnableTrace(trace)
+        .setEnableStreaming(true)
+        .setBrokerRequest(brokerRequest)
+        .setSegments(segments)
+        .setAuthHeaders(AuthProviderUtils.makeAuthHeadersMap(_serverAdminAuthProvider))
+        .build();
   }
 
   public static class PinotServerStreamingQueryClient {
